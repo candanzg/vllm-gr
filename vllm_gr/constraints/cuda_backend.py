@@ -5,18 +5,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from enum import Enum, auto
 from typing import TypedDict, cast
 
 import torch
 
 from vllm_gr.constraints.backend import (
+    BackendState,
     ConstraintBackendInfo,
     ConstraintMetadata,
     ConstraintOutput,
+    SelectionRequest,
+    SelectionResult,
     build_constraint_output,
+    metadata_from_request,
+    result_from_output,
     validate_select_inputs,
 )
+from vllm_gr.constraints.readiness import ReadinessCase, run_cuda_readiness
 from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
     rec_constrained_topk_cuda,
@@ -25,10 +30,7 @@ from vllm_gr.ops.cuda.rec_constrained_topk import (
 )
 
 
-class _BackendState(Enum):
-    INITIALIZING = auto()
-    READY = auto()
-    CLOSED = auto()
+_BackendState = BackendState
 
 
 _ConstraintTables = tuple[
@@ -97,6 +99,13 @@ class CUDAConstraintBackend:
     @property
     def info(self) -> ConstraintBackendInfo:
         return self._info
+
+    @property
+    def state(self) -> BackendState:
+        return self._state
+
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        return result_from_output(self.select(logits, metadata_from_request(request)))
 
     @property
     def is_ready(self) -> bool:
@@ -241,6 +250,26 @@ class CUDAConstraintBackend:
         output = self._invoke(logits, metadata)
         assert output is not None
         return output
+
+    def verify(
+        self,
+        *,
+        cases: tuple[ReadinessCase, ...],
+        device: torch.device,
+        dtype: torch.dtype,
+        max_rows: int,
+    ) -> None:
+        """Run the startup probe while the backend is still initializing."""
+
+        if self._state is not _BackendState.INITIALIZING:
+            raise RuntimeError("CUDA readiness can only run while initializing")
+        run_cuda_readiness(
+            self,
+            cases=cases,
+            device=device,
+            dtype=dtype,
+            max_rows=max_rows,
+        )
 
     def mark_ready(self) -> None:
         if self._state is not _BackendState.INITIALIZING:

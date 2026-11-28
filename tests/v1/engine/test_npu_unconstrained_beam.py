@@ -17,7 +17,11 @@ from vllm.v1.engine import EngineCoreRequest
 
 from tests.helpers.gr_config import table_constraint, worker_config
 from vllm_gr.config import ConstraintConfig, ConstraintMode, GRConfig
-from vllm_gr.constraints.backend import ConstraintOutput
+from vllm_gr.constraints.backend import (
+    ConstraintOutput,
+    metadata_from_request,
+    result_from_output,
+)
 from vllm_gr.ops.npu.unconstrained_topk import select_unconstrained_candidates
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -269,7 +273,10 @@ def test_catalog_free_prefill_uses_full_vocab_without_constraint_state(
     logits = stage.logits.clone()
     # A leftover backend must not override explicit unconstrained generation.
     stage.worker.constraint_backend = SimpleNamespace(
-        select=Mock(side_effect=AssertionError("catalog-free selection queried the backend"))
+        select=Mock(side_effect=AssertionError("catalog-free selection queried the backend")),
+        select_request=Mock(
+            side_effect=AssertionError("catalog-free selection queried the backend")
+        ),
     )
     monkeypatch.setattr(
         stage, "_constraint_prefixes", Mock(side_effect=AssertionError("unexpected prefix access"))
@@ -296,6 +303,9 @@ def test_constrained_prefill_keeps_backend_scores_and_prefix_metadata(batch_size
     backend = SimpleNamespace(
         info=SimpleNamespace(max_rows=batch_size), select=Mock(return_value=candidates)
     )
+    backend.select_request = lambda logits, request: result_from_output(
+        backend.select(logits, metadata_from_request(request))
+    )
     stage.worker.constraint_backend = backend
     stage.sample()
     backend.select.assert_called_once()
@@ -303,7 +313,9 @@ def test_constrained_prefill_keeps_backend_scores_and_prefix_metadata(batch_size
     assert metadata.prefix_token_ids.shape == (batch_size, 3)
     assert metadata.current_step == 0 and metadata.top_k == 2
     torch.testing.assert_close(metadata.temperatures, torch.full((batch_size,), 0.5))
-    assert stage.prefill_candidates is candidates
+    assert stage.prefill_candidates.token_ids is candidates.token_ids
+    assert stage.prefill_candidates.logprobs is candidates.logprobs
+    assert stage.prefill_candidates.valid_mask is candidates.valid_mask
 
 
 @pytest.mark.parametrize(

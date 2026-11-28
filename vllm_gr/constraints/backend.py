@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -15,6 +16,67 @@ from vllm_gr.constraints.scoring import INVALID_LOGIT
 from vllm_gr.constraints.table import ConstraintTableMetadata
 
 _LOGIT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+class BackendState(Enum):
+    """Lifecycle shared by every backend implementation."""
+
+    INITIALIZING = auto()
+    READY = auto()
+    CLOSED = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class Capabilities:
+    """What a backend can do, so callers stop probing with ``getattr``."""
+
+    fixed_output: bool = False
+    host_routing: bool = False
+    sliced_logits: bool = False
+    kernel_valid_mask: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SingleRoot:
+    """Every row uses root 0."""
+
+
+@dataclass(frozen=True, slots=True)
+class HostRoots:
+    """One host-side root ID per row, already validated at admission."""
+
+    roots: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceRoots:
+    """One int32 device tensor of root IDs per row."""
+
+    roots: torch.Tensor
+
+
+Routing = SingleRoot | HostRoots | DeviceRoots
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionRequest:
+    """One constrained-selection call, independent of a backend's internals."""
+
+    prefixes: torch.Tensor  # int32 [rows, depth]
+    temperatures: torch.Tensor  # float32 [1] or [rows]
+    step: int
+    top_k: int
+    routing: Routing = field(default_factory=SingleRoot)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionResult:
+    """Fixed-width constrained candidates on the logits device."""
+
+    token_ids: torch.Tensor  # int32 [rows, top_k]
+    logprobs: torch.Tensor  # float32 [rows, top_k]
+    valid_mask: torch.Tensor  # bool [rows, top_k]
+    valid_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +89,7 @@ class ConstraintBackendInfo:
     max_rows: int
     host_memory_bytes: int
     device_memory_bytes: int
+    capabilities: Capabilities = Capabilities()
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,13 +134,66 @@ class ConstraintBackend(Protocol):
     @property
     def info(self) -> ConstraintBackendInfo: ...
 
+    @property
+    def state(self) -> BackendState: ...
+
     def select(
         self,
         logits: torch.Tensor,
         metadata: ConstraintMetadata,
     ) -> ConstraintOutput: ...
 
+    def select_request(
+        self,
+        logits: torch.Tensor,
+        request: SelectionRequest,
+    ) -> SelectionResult: ...
+
     def close(self) -> None: ...
+
+
+def request_from_metadata(metadata: ConstraintMetadata) -> SelectionRequest:
+    """Express the legacy per-call metadata as a selection request."""
+
+    routing: Routing = SingleRoot() if metadata.trie_ids is None else DeviceRoots(metadata.trie_ids)
+    return SelectionRequest(
+        prefixes=metadata.prefix_token_ids,
+        temperatures=metadata.temperatures,
+        step=metadata.current_step,
+        top_k=metadata.top_k,
+        routing=routing,
+    )
+
+
+def metadata_from_request(request: SelectionRequest) -> ConstraintMetadata:
+    """Express a selection request through the legacy metadata ABI."""
+
+    if isinstance(request.routing, DeviceRoots):
+        trie_ids = request.routing.roots
+    elif isinstance(request.routing, HostRoots):
+        trie_ids = torch.tensor(
+            request.routing.roots, dtype=torch.int32, device=request.prefixes.device
+        )
+    else:
+        trie_ids = None
+    return ConstraintMetadata(
+        prefix_token_ids=request.prefixes,
+        temperatures=request.temperatures,
+        current_step=request.step,
+        top_k=request.top_k,
+        trie_ids=trie_ids,
+    )
+
+
+def result_from_output(
+    output: ConstraintOutput, valid_counts: torch.Tensor | None = None
+) -> SelectionResult:
+    return SelectionResult(
+        token_ids=output.token_ids,
+        logprobs=output.logprobs,
+        valid_mask=output.valid_mask,
+        valid_counts=valid_counts,
+    )
 
 
 def validate_select_inputs(

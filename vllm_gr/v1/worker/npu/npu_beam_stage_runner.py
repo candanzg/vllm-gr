@@ -22,7 +22,13 @@ import numpy as np
 import torch
 
 from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import (
+    ConstraintMetadata,
+    ConstraintOutput,
+    HostRoots,
+    SelectionRequest,
+    SingleRoot,
+)
 from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -662,20 +668,32 @@ class NPUEagerBeamStageRunner:
             raise RuntimeError(f"NPU constraint backend has invalid max_rows={max_rows}")
         if trie_ids is not None and len(trie_ids) != logits.shape[0]:
             raise RuntimeError("NPU Trie selectors must match physical candidate rows")
-
-        select_for_rows: (
-            Callable[[torch.Tensor, ConstraintMetadata, tuple[int, ...]], ConstraintOutput] | None
-        ) = None
         if trie_ids is not None:
-            host_selector = getattr(backend, "select_for_rows", None)
-            if not callable(host_selector):
+            capabilities = getattr(backend.info, "capabilities", None)
+            if capabilities is None or not capabilities.host_routing:
                 raise RuntimeError("NPU multi-trie selection requires host-row routing")
-            select_for_rows = host_selector
+
+        def run(
+            chunk_logits: torch.Tensor,
+            chunk_metadata: ConstraintMetadata,
+            chunk_roots: tuple[int, ...] | None,
+        ) -> ConstraintOutput:
+            request = SelectionRequest(
+                prefixes=chunk_metadata.prefix_token_ids,
+                temperatures=chunk_metadata.temperatures,
+                step=chunk_metadata.current_step,
+                top_k=chunk_metadata.top_k,
+                routing=SingleRoot() if chunk_roots is None else HostRoots(chunk_roots),
+            )
+            result = backend.select_request(chunk_logits, request)
+            return ConstraintOutput(
+                token_ids=result.token_ids,
+                logprobs=result.logprobs,
+                valid_mask=result.valid_mask,
+            )
+
         if logits.shape[0] <= max_rows:
-            if trie_ids is None:
-                return backend.select(logits, metadata)
-            assert select_for_rows is not None
-            return select_for_rows(logits, metadata, trie_ids)
+            return run(logits, metadata, trie_ids)
 
         outputs: list[ConstraintOutput] = []
         for start in range(0, logits.shape[0], max_rows):
@@ -691,11 +709,11 @@ class NPUEagerBeamStageRunner:
                 trie_ids=None if metadata.trie_ids is None else metadata.trie_ids[start:stop],
             )
             chunk_logits = logits[start:stop].contiguous()
-            if trie_ids is None:
-                outputs.append(backend.select(chunk_logits, chunk_metadata))
-            else:
-                assert select_for_rows is not None
-                outputs.append(select_for_rows(chunk_logits, chunk_metadata, trie_ids[start:stop]))
+            outputs.append(
+                run(
+                    chunk_logits, chunk_metadata, None if trie_ids is None else trie_ids[start:stop]
+                )
+            )
 
         return ConstraintOutput(
             token_ids=torch.cat([output.token_ids for output in outputs], dim=0),

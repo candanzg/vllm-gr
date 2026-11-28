@@ -11,10 +11,15 @@ from numpy.typing import NDArray
 
 from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
+    BackendState,
     ConstraintBackendInfo,
     ConstraintMetadata,
     ConstraintOutput,
+    SelectionRequest,
+    SelectionResult,
     build_constraint_output,
+    metadata_from_request,
+    result_from_output,
     validate_select_inputs,
 )
 from vllm_gr.constraints.scoring import score_selected_tokens
@@ -35,6 +40,13 @@ class CPUConstraintBackend:
     @property
     def info(self) -> ConstraintBackendInfo:
         return self._info
+
+    @property
+    def state(self) -> BackendState:
+        return BackendState.CLOSED if self._closed else BackendState.READY
+
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        return result_from_output(self.select(logits, metadata_from_request(request)))
 
     def _require_table(self) -> ConstraintTable:
         if self._closed or self._table is None:

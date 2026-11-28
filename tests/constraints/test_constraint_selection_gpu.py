@@ -21,6 +21,7 @@ from vllm_gr.config import (
 from vllm_gr.constraints import loader
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 from vllm_gr.constraints.loader import load_constraint_backend
 
 pytestmark = [
@@ -119,8 +120,8 @@ def test_cuda_readiness_failure_closes_unpublished_backend(
 
     monkeypatch.setattr(loader, "_upload_cuda_backend", record_upload)
     monkeypatch.setattr(
-        loader,
-        "_run_cuda_readiness",
+        CUDAConstraintBackend,
+        "verify",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("readiness failed")),
     )
     with pytest.raises(RuntimeError, match="readiness failed"):

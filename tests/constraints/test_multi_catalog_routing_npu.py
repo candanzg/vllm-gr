@@ -13,7 +13,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import (
+    Capabilities,
+    ConstraintMetadata,
+    ConstraintOutput,
+    HostRoots,
+    result_from_output,
+)
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import NPUEagerStagePlan
 from vllm_gr.v1.worker.npu.npu_beam_stage_runner import NPUEagerBeamStageRunner
@@ -194,7 +200,17 @@ def test_chunked_host_routing_preserves_selectors_prefixes_and_row_order_without
             token_ids, logits[:, :2].contiguous(), torch.ones_like(token_ids, dtype=torch.bool)
         )
 
-    backend = SimpleNamespace(info=SimpleNamespace(max_rows=max_rows), select_for_rows=select)
+    def select_request(logits: torch.Tensor, request: Any) -> Any:
+        assert isinstance(request.routing, HostRoots)
+        part = ConstraintMetadata(
+            request.prefixes, request.temperatures, request.step, request.top_k
+        )
+        return result_from_output(select(logits, part, request.routing.roots))
+
+    backend = SimpleNamespace(
+        info=SimpleNamespace(max_rows=max_rows, capabilities=Capabilities(host_routing=True)),
+        select_request=select_request,
+    )
 
     def forbidden(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("NPU host routing must not transfer or read device selectors")

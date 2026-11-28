@@ -21,6 +21,8 @@ from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
     ConstraintBackendInfo,
     ConstraintMetadata,
+    HostRoots,
+    SelectionRequest,
 )
 from vllm_gr.constraints.json_compiler import compile_relations_json
 from vllm_gr.constraints.loader import load_constraint_backend
@@ -150,6 +152,31 @@ def test_npu_backend_passes_the_six_tensors_and_exact_attributes() -> None:
     assert isinstance(prefixes, torch.Tensor)
     assert tuple(prefixes.shape) == (1, 1, 3)
     assert args[9:] == (2, 2, 2, 2)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_select_request_keeps_host_roots_out_of_device_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.constraints import npu_backend as npu_backend_module
+
+    def forbidden(request: object) -> object:
+        raise AssertionError("HostRoots must not be converted into device trie_ids")
+
+    backend = _backend(_reference_op)
+    backend.mark_ready()
+    request = SelectionRequest(
+        prefixes=torch.tensor([[1, 2, 0]], dtype=torch.int32),
+        temperatures=torch.ones(1, dtype=torch.float32),
+        step=0,
+        top_k=2,
+        routing=HostRoots((0,)),
+    )
+    monkeypatch.setattr(npu_backend_module, "metadata_from_request", forbidden)
+    result = backend.select_request(torch.zeros(1, 6), request)
+    assert tuple(result.token_ids.shape) == (1, 2)
+    assert result.token_ids.dtype == torch.int32
 
 
 @pytest.mark.cpu_test
@@ -288,7 +315,7 @@ def test_real_npu_readiness_failure_closes_unpublished_backend(
         raise RuntimeError("readiness failed")
 
     monkeypatch.setattr(loader, "_upload_npu_backend", record_upload)
-    monkeypatch.setattr(loader, "_run_npu_readiness", fail_readiness)
+    monkeypatch.setattr(NPUConstraintBackend, "verify", fail_readiness)
     with pytest.raises(RuntimeError, match="readiness failed"):
         load_constraint_backend(
             ConstraintTableSpec(

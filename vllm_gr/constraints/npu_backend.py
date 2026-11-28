@@ -6,29 +6,35 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from enum import Enum, auto
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm_gr.constraints.backend import (
+    BackendState,
     ConstraintBackendInfo,
     ConstraintMetadata,
     ConstraintOutput,
+    HostRoots,
+    SelectionRequest,
+    SelectionResult,
     build_constraint_output,
+    metadata_from_request,
+    result_from_output,
     validate_select_inputs,
 )
 from vllm_gr.constraints.npu_tables import NPUStageVocab
+from vllm_gr.constraints.readiness import ReadinessCase, run_device_readiness
 from vllm_gr.constraints.validity import (
     constraint_candidate_counts,
     valid_mask_from_counts,
 )
-from vllm_gr.ops.npu.rec_constrained_topk import NPUConstraintOp
+
+if TYPE_CHECKING:
+    from vllm_gr.ops.npu.rec_constrained_topk import NPUConstraintOp
 
 
-class _BackendState(Enum):
-    INITIALIZING = auto()
-    READY = auto()
-    CLOSED = auto()
+_BackendState = BackendState
 
 
 class NPUConstraintBackend:
@@ -79,6 +85,27 @@ class NPUConstraintBackend:
     @property
     def info(self) -> ConstraintBackendInfo:
         return self._info
+
+    @property
+    def state(self) -> BackendState:
+        return self._state
+
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        if isinstance(request.routing, HostRoots):
+            # Host roots stay on the host. Going through metadata_from_request
+            # would first materialize a device tensor for routing and then
+            # discard it in select_for_rows, adding an allocation and a
+            # host-to-device copy to every multi-trie chunk.
+            metadata = ConstraintMetadata(
+                prefix_token_ids=request.prefixes,
+                temperatures=request.temperatures,
+                current_step=request.step,
+                top_k=request.top_k,
+                trie_ids=None,
+            )
+            output = self.select_for_rows(logits, metadata, request.routing.roots)
+            return result_from_output(output)
+        return result_from_output(self.select(logits, metadata_from_request(request)))
 
     @property
     def stage_vocab(self) -> NPUStageVocab | None:
@@ -273,6 +300,39 @@ class NPUConstraintBackend:
         if self._state is not _BackendState.INITIALIZING:
             raise RuntimeError("NPU readiness can only run while initializing")
         return self._select_checked(logits, metadata)
+
+    def verify(
+        self,
+        *,
+        cases: tuple[ReadinessCase, ...],
+        device: torch.device,
+        dtype: torch.dtype,
+        max_rows: int,
+    ) -> None:
+        """Run the startup probe while the backend is still initializing."""
+
+        if self._state is not _BackendState.INITIALIZING:
+            raise RuntimeError("NPU readiness can only run while initializing")
+        # The NPU operator keeps candidate-set normalization, and its stage
+        # projection needs a second pass over the compact vocabulary.
+        run_device_readiness(
+            self,
+            cases=cases,
+            device=device,
+            dtype=dtype,
+            max_rows=max_rows,
+            normalize_over_candidates=True,
+        )
+        if self._stage_vocab is not None:
+            run_device_readiness(
+                self,
+                cases=cases,
+                device=device,
+                dtype=dtype,
+                max_rows=max_rows,
+                normalize_over_candidates=True,
+                stage_vocab=self._stage_vocab,
+            )
 
     def mark_ready(self) -> None:
         if self._state is not _BackendState.INITIALIZING:

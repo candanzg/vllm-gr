@@ -23,7 +23,7 @@ import torch
 from tests.constraints.test_stage_vocab_npu import _candidate_set_op
 from vllm_gr.config import ConstraintBackendKind, ConstraintTableSpec
 from vllm_gr.config.models import MULTI_TRIE_CONSTRAINT_TABLE_FORMAT
-from vllm_gr.constraints import loader
+from vllm_gr.constraints import loader, readiness
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.backend import (
@@ -67,7 +67,7 @@ def upload_npu_tries(
     compact: bool,
     op: Callable[..., tuple[torch.Tensor, torch.Tensor]] = _candidate_set_op,
 ) -> NPUConstraintBackend:
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     backend, _ = loader._upload_npu_backend(  # noqa: SLF001
         table,
         device=torch.device("cpu"),
@@ -269,7 +269,7 @@ def test_readiness_covers_every_root_and_both_projection_domains(
 ) -> None:
     table = make_npu_tries()
     observed: list[tuple[int, int, bool]] = []
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     backend, cases = loader._upload_npu_backend(  # noqa: SLF001
         table,
         device=torch.device("cpu"),
@@ -291,8 +291,7 @@ def test_readiness_covers_every_root_and_both_projection_domains(
         lambda self, logits, metadata: observe(logits, metadata),
     )
     try:
-        loader._run_npu_readiness(  # noqa: SLF001
-            backend,
+        backend.verify(
             cases=cases,
             device=torch.device("cpu"),
             dtype=torch.float32,
@@ -373,7 +372,7 @@ def test_multi_root_partial_upload_releases_owned_tensors_with_original_error(
         return tensor
 
     monkeypatch.setattr(loader, "_upload_table_tensor", upload)
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     with pytest.raises(RuntimeError) as raised:
         loader._upload_npu_backend(  # noqa: SLF001
             table,

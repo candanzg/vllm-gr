@@ -15,7 +15,12 @@ from vllm.v1.core.sched.output import NewRequestData
 
 from tests.helpers.gr_config import table_constraint, worker_config
 from vllm_gr.config import GRConfig
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import (
+    ConstraintMetadata,
+    ConstraintOutput,
+    metadata_from_request,
+    result_from_output,
+)
 from vllm_gr.v1.attention.backends.npu_cache_layout import restore_npu_cache_pool_layout
 from vllm_gr.v1.beam.execution_batch import BeamExecutionContractError
 from vllm_gr.v1.worker import gr_context as _gr_context
@@ -28,6 +33,19 @@ from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import (
 )
 from vllm_gr.v1.worker.npu.npu_beam_stage_runner import NPUEagerBeamStageRunner
 from vllm_gr.v1.worker.npu.npu_model_runner_inputs import InputBatchProxy
+
+
+def _backend_double(*, max_rows: int, select: Any) -> SimpleNamespace:
+    """A constraint backend double implementing both selection entry points."""
+
+    def select_request(logits: torch.Tensor, request: Any) -> Any:
+        return result_from_output(select(logits, metadata_from_request(request)))
+
+    return SimpleNamespace(
+        info=SimpleNamespace(max_rows=max_rows),
+        select=select,
+        select_request=select_request,
+    )
 
 
 def _eager_stage_output(
@@ -1679,10 +1697,7 @@ def test_npu_stage_runner_receipt_preserves_owner_generation() -> None:
 
     worker = SimpleNamespace(
         _current_scheduler_output=scheduler_output,
-        constraint_backend=SimpleNamespace(
-            info=SimpleNamespace(max_rows=1),
-            select=select,
-        ),
+        constraint_backend=_backend_double(max_rows=1, select=select),
         execute_model_state=object(),
         kv_connector_output=object(),
     )
@@ -1740,7 +1755,7 @@ def test_npu_prefill_sample_preserves_candidate_and_winner_shape_errors(
 
     worker = SimpleNamespace(
         _current_scheduler_output=scheduled,
-        constraint_backend=SimpleNamespace(info=SimpleNamespace(max_rows=2), select=select),
+        constraint_backend=_backend_double(max_rows=2, select=select),
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
@@ -1758,7 +1773,10 @@ def test_npu_prefill_sample_preserves_candidate_and_winner_shape_errors(
     assert str(error.value) == message
 
     if error_type is BeamExecutionContractError:
-        assert stage.prefill_candidates is candidates
+        assert isinstance(stage.prefill_candidates, ConstraintOutput)
+        assert stage.prefill_candidates.token_ids is candidates.token_ids
+        assert stage.prefill_candidates.logprobs is candidates.logprobs
+        assert stage.prefill_candidates.valid_mask is candidates.valid_mask
     else:
         assert stage.prefill_candidates is previous_candidates
     assert stage.latest_token_ids is previous_token_ids
@@ -1807,7 +1825,7 @@ def test_npu_decode_sample_accepts_candidate_width_distinct_from_winner_width(
     monkeypatch.setattr(npu_beam_stage_runner, "run_beam_decision_candidates", decide)
     worker = SimpleNamespace(
         _current_scheduler_output=scheduled,
-        constraint_backend=SimpleNamespace(info=SimpleNamespace(max_rows=2), select=select),
+        constraint_backend=_backend_double(max_rows=2, select=select),
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
@@ -1959,9 +1977,7 @@ def test_npu_single_step_filters_candidates_before_return_limit(
 
     worker = SimpleNamespace(
         _current_scheduler_output=scheduled,
-        constraint_backend=SimpleNamespace(
-            info=SimpleNamespace(max_rows=batch_size), select=select
-        ),
+        constraint_backend=_backend_double(max_rows=batch_size, select=select),
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
@@ -2419,9 +2435,7 @@ def test_npu_parent_history_follows_output_options_through_session(
         vllm_config=worker_config(GRConfig(constraint=table_constraint())),
         _gr_npu_graph_context=context,
         _gr_npu_beam_graph_shapes={(batch_size, 3)},
-        constraint_backend=SimpleNamespace(
-            info=SimpleNamespace(max_rows=batch_size * 3), select=select
-        ),
+        constraint_backend=_backend_double(max_rows=batch_size * 3, select=select),
         execute_model_state=None,
         kv_connector_output=None,
     )
@@ -2635,9 +2649,8 @@ def test_npu_dynamic_parent_history_is_not_advanced_twice(
     )
     stage.worker = SimpleNamespace(
         _current_scheduler_output=scheduled,
-        constraint_backend=SimpleNamespace(
-            info=SimpleNamespace(max_rows=execution.num_execution_rows),
-            select=Mock(return_value=candidates),
+        constraint_backend=_backend_double(
+            max_rows=execution.num_execution_rows, select=Mock(return_value=candidates)
         ),
     )
     stage.logits = torch.zeros(execution.num_execution_rows, 128)
@@ -2727,16 +2740,22 @@ def test_npu_constraint_candidates_single_call_preserves_tensors(
         nonlocal calls
         calls += 1
         assert actual_logits is logits
-        assert actual_metadata is metadata
+        assert actual_metadata.prefix_token_ids is metadata.prefix_token_ids
+        assert actual_metadata.temperatures is metadata.temperatures
+        assert actual_metadata.current_step == metadata.current_step
+        assert actual_metadata.top_k == metadata.top_k
+        assert actual_metadata.trie_ids is None
         return expected
 
     stage = object.__new__(NPUEagerBeamStageRunner)
     result = stage._select_constraint_candidates(
-        SimpleNamespace(info=SimpleNamespace(max_rows=512), select=select), logits, metadata
+        _backend_double(max_rows=512, select=select), logits, metadata
     )
 
     assert calls == 1
-    assert result is expected
+    assert result.token_ids is expected.token_ids
+    assert result.logprobs is expected.logprobs
+    assert result.valid_mask is expected.valid_mask
 
 
 @pytest.mark.parametrize("rows,max_rows", [(6, 3), (512, 128), (512, 192)])  # type: ignore[misc]
@@ -2766,7 +2785,7 @@ def test_npu_constraint_candidates_chunk_multi_batch_rows(
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     result = stage._select_constraint_candidates(
-        SimpleNamespace(info=SimpleNamespace(max_rows=max_rows), select=select),
+        _backend_double(max_rows=max_rows, select=select),
         torch.arange(rows, dtype=torch.float32)[:, None].expand(-1, max(top_k, 4)),
         metadata,
     )

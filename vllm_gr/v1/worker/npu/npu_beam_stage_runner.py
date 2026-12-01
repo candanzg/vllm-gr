@@ -23,6 +23,7 @@ import torch
 
 from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
 from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -479,7 +480,7 @@ class NPUEagerBeamStageRunner:
                 current_step=plan.execution.stage_index,
                 top_k=plan.execution.candidate_top_k,
             )
-            backend = getattr(self.worker, "constraint_backend", None)
+            backend = current_backend(getattr(self.worker, "constraint_backend", None))
             if backend is None or not callable(getattr(backend, "select", None)):
                 raise RuntimeError("NPU GR requires a loaded canonical constraint backend")
             candidates = self._select_constraint_candidates(
@@ -912,7 +913,7 @@ class NPUEagerBeamStageRunner:
         self, plan: NPUEagerStagePlan, request: BeamBatchRequest | None
     ) -> tuple[int, ...] | None:
         """Validate immutable request selectors before retaining session state."""
-        backend = getattr(self.worker, "constraint_backend", None)
+        backend = current_backend(getattr(self.worker, "constraint_backend", None))
         trie_count = backend.info.table_metadata.trie_count if backend is not None else 1
         if type(trie_count) is not int or trie_count < 1:
             raise RuntimeError("NPU constraint backend has an invalid live Trie count")
@@ -969,7 +970,7 @@ def get_npu_stage_runner(worker: Any, scheduler_output: Any) -> NPUEagerBeamStag
     metadata = next(iter(getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR).values()))
     candidate_widths = getattr(metadata.beam_params, "per_parent_beam_widths", None)
     if candidate_widths is not None:
-        backend = getattr(worker, "constraint_backend", None)
+        backend = current_backend(getattr(worker, "constraint_backend", None))
         info = getattr(backend, "info", None)
         if backend is None or info is None:
             raise ValueError("NPU per-parent widths require a loaded constraint backend")

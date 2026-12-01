@@ -1,7 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Safetensors persistence for the canonical constraint-table artifact."""
+"""Safetensors persistence for the canonical constraint-table artifact.
+
+Two digests exist and mean different things:
+
+- The *file digest* is the SHA-256 of the exact artifact bytes. Deployment
+  configuration pins it, and :func:`load_constraint_table_artifact` compares it
+  before parsing, so a published artifact is identified by its bytes.
+- The *compiled-table digest* from :func:`compute_resource_digest` covers the
+  table arrays, degrees, vocabulary size and compiler format. It identifies a
+  compilation result, not a file.
+
+Only the file digest is stored in the artifact metadata
+(``metadata.artifact_digest``). The compiled-table digest is not persisted.
+"""
 
 from __future__ import annotations
 

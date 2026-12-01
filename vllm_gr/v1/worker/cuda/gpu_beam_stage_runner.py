@@ -27,6 +27,7 @@ from vllm_gr.config.models import (
 )
 from vllm_gr.constraints.backend import ConstraintMetadata
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
+from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     LOCAL_TILE_SIZE,
 )
@@ -609,7 +610,7 @@ class GPUBeamStageRunner:
 
     def configure_trie_ids(self, trie_ids: tuple[int, ...] | None) -> None:
         """Keep per-width request-major selectors stable across adapter reuse."""
-        if self.backend is None or self.backend.info.table_metadata.trie_count == 1:
+        if self.backend is None or current_backend(self.backend).info.table_metadata.trie_count == 1:
             return
         if trie_ids is None or len(trie_ids) != len(self.bindings):
             raise ValueError("multi-trie execution requires one trie_id per request")
@@ -629,7 +630,7 @@ class GPUBeamStageRunner:
             raise RuntimeError("GR session is closed")
         if (
             self.backend is not None
-            and not self.backend.is_ready
+            and not current_backend(self.backend).is_ready
             or self.beam.workspace.execution_owner is not self
             or self.beam.session.context._gr_execution_owner is not self
         ):
@@ -972,7 +973,7 @@ class GPUBeamStageRunner:
                             f"{tuple(tensor.shape)} {tensor.dtype} {tensor.device}"
                         )
                 if self.backend is not None:
-                    self.backend.select_out_unchecked(
+                    current_backend(self.backend).select_out_unchecked(
                         self.logits,
                         ConstraintMetadata(
                             self.prefixes[:rows],
@@ -1282,10 +1283,9 @@ def get_stage_runner(
             "persistent GR requires CUDA async, TP/PP/DP=1, FP16/BF16 and matching capacity"
         )
     backend = getattr(worker, "constraint_backend", None)
+    current = current_backend(backend)
     unconstrained = configured_constraint_mode(cfg) is ConstraintMode.NONE
-    if not unconstrained and (
-        backend is None or not isinstance(backend.get(), CUDAConstraintBackend)
-    ):
+    if not unconstrained and (backend is None or not isinstance(current, CUDAConstraintBackend)):
         raise ValueError("persistent GR requires a loaded canonical CUDA Constraint Table")
     if (
         existing is not None
@@ -1297,18 +1297,18 @@ def get_stage_runner(
             "Asynchronous scheduling captured constraint/model binding cannot change after startup"
         )
     if backend is not None and (
-        not backend.is_ready
-        or backend.info.table_metadata.vocab_size != worker.model_config.get_vocab_size()
-        or any(table.device != worker.device for table in backend._tables())
+        not current.is_ready
+        or current.info.table_metadata.vocab_size != worker.model_config.get_vocab_size()
+        or any(table.device != worker.device for table in current.tables())
     ):
         raise ValueError("constraint backend is not ready or its model/device binding differs")
     candidate_width = resolve_candidate_width(cfg)
     # A request-level per-stage K schedule overrides the configured scalar K.
     required_top_k = max(m.beam_params.per_parent_beam_widths or (candidate_width,))
     if backend is not None and (
-        backend.info.max_rows
+        current.info.max_rows
         < hooks_type.required_constraint_rows(len(m.request_ids), cfg.beam_max_width)
-        or backend.info.max_top_k < required_top_k
+        or current.info.max_top_k < required_top_k
     ):
         raise ValueError(
             "constraint backend capacity is smaller than requested Beam or candidate widths"
@@ -1359,7 +1359,7 @@ def get_stage_runner(
         BeamPostprocessWorkspaceKey(cfg.beam_max_width, candidate_width, worker.model_config.dtype)
     )
     view = BeamBatchExecutionView.from_stage_metadata(m)
-    trie_count = backend.info.table_metadata.trie_count if backend is not None else 1
+    trie_count = current.info.table_metadata.trie_count if current is not None else 1
     trie_ids = None
     if m.session_init is not None:
         trie_ids = tuple(item.trie_id for item in m.session_init.items)

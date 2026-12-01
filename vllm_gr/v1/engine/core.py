@@ -17,6 +17,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 
+from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 from vllm_gr.v1.engine.core_socket import process_input_sockets as process_input_sockets
 
@@ -25,7 +26,7 @@ logger = init_logger(__name__)
 
 def loaded_constraint_trie_count(worker: Any) -> int:
     """Read the validated, live table once through the executor startup RPC."""
-    backend = getattr(worker.model_runner, "constraint_backend", None)
+    backend = current_backend(getattr(worker.model_runner, "constraint_backend", None))
     return backend.info.table_metadata.trie_count if backend is not None else 1
 
 

@@ -17,7 +17,12 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
+from vllm_gr.constraints.table import (
+    CONSTRAINT_TABLE_TENSOR_NAMES,
+    ConstraintTable,
+    trie_pair_key,
+    trie_row,
+)
 
 
 def npu_trie_arrays(table: ConstraintTable, trie_id: int) -> tuple[NDArray[Any], ...]:
@@ -28,10 +33,14 @@ def npu_trie_arrays(table: ConstraintTable, trie_id: int) -> tuple[NDArray[Any],
         return tuple(getattr(table, name) for name in CONSTRAINT_TABLE_TENSOR_NAMES)
     vocab = table.metadata.vocab_size
     first_begin, first_end = table.root_offsets[trie_id : trie_id + 2]
-    offsets1 = table.prefix1_offsets[trie_id * vocab : (trie_id + 1) * vocab + 1]
+    offsets1 = table.prefix1_offsets[
+        trie_row(trie_id, vocab, 0) : trie_row(trie_id + 1, vocab, 0) + 1
+    ]
     begin1, end1 = int(offsets1[0]), int(offsets1[-1])
-    root_key = trie_id * vocab**2
-    pair_begin, pair_end = np.searchsorted(table.prefix1_pair_keys, [root_key, root_key + vocab**2])
+    root_key = trie_pair_key(trie_id, vocab, 0, 0)
+    pair_begin, pair_end = np.searchsorted(
+        table.prefix1_pair_keys, [root_key, trie_pair_key(trie_id + 1, vocab, 0, 0)]
+    )
     offsets2 = table.prefix2_value_offsets[pair_begin : pair_end + 1]
     begin2, end2 = int(offsets2[0]), int(offsets2[-1])
     return (

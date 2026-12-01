@@ -50,6 +50,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     validate_dispatch,
 )
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers, bind_device_inputs
+from vllm_gr.constraints.versioned_table import VersionedConstraintTable, current_backend
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -75,6 +76,28 @@ def test_admission_accepts_full_attention(dtype):
     done = torch.Event()
     done.record()
     owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.l2  # type: ignore[misc]
+def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
+    """The wrapper stays the binding identity; backend access unwraps it.
+
+    ``admission_worker`` installs a real ``VersionedConstraintTable`` (no
+    attribute forwarding). Initialization, admission and sampling must resolve
+    its current backend instead of reading members off the wrapper.
+    """
+    worker = admission_worker(dtype=dtype)
+    wrapper = worker.constraint_backend
+    assert isinstance(wrapper, VersionedConstraintTable)
+
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+    assert owner.backend is wrapper
+    assert current_backend(owner.backend) is wrapper.get()
+
+    owner.admit(dispatch(metadata()))
+    owner.sample().get_output()
+    owner.release(owner.binding, consumer_done=torch.Event())
 
 
 @pytest.mark.l2

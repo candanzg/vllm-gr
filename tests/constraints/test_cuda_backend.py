@@ -140,7 +140,7 @@ def test_cuda_readiness_failure_closes_unpublished_backend(
         )
     assert len(uploaded) == 1
     with pytest.raises(RuntimeError, match="closed"):
-        uploaded[0]._tables()  # type: ignore[attr-defined]  # noqa: SLF001
+        uploaded[0].tables()  # type: ignore[attr-defined]
 
 
 def test_cuda_loader_rejects_fp32_logits_before_upload(tmp_path: Path) -> None:
@@ -297,8 +297,8 @@ def test_canonical_worker_enables_vocab_slice_before_first_forward(
                     torch.tensor([0, 1], dtype=torch.int32, device="cuda") if multi_trie else None
                 ),
             )
-            expected = runner.constraint_backend.select(full_logits, metadata)
-            actual = runner.constraint_backend.select(sliced_logits, metadata)
+            expected = runner.constraint_backend.current.select(full_logits, metadata)
+            actual = runner.constraint_backend.current.select(sliced_logits, metadata)
             assert torch.equal(actual.token_ids, expected.token_ids)
             assert torch.equal(actual.valid_mask, expected.valid_mask)
             full_ref = score_selected_tokens(
@@ -393,30 +393,3 @@ def test_cuda_backend_scores_over_full_window_not_candidate_set(
         torch.ones(1, dtype=torch.float32, device="cuda"),
     )
     torch.testing.assert_close(output.logprobs, expected, rtol=2e-3, atol=2e-3)
-
-
-@pytest.mark.l2  # type: ignore[misc]
-def test_cuda_execution_uses_loaded_table_token_window() -> None:
-    from unittest.mock import MagicMock
-
-    from vllm_gr.constraints.compiler import ConstraintTableCompiler
-    from vllm_gr.constraints.execution import CUDAConstrainedTopKExecution
-    from vllm_gr.constraints.json_compiler import compile_relations_json
-
-    tokenizer = MagicMock()
-    tokenizer.get_vocab.return_value = {str(i): i for i in range(32)}
-    tokenizer.convert_tokens_to_ids.side_effect = lambda values: [int(v) for v in values]
-    compiler = ConstraintTableCompiler(tokenizer, 32)
-    execution = CUDAConstrainedTopKExecution("cuda")
-    logits = torch.zeros((1, 32), dtype=torch.float16, device="cuda")
-    group = torch.zeros((1, 1, 1), dtype=torch.int32, device="cuda")
-    temperatures = torch.ones(1, device="cuda")
-    for start in (3, 19):
-        document = compile_relations_json([[str(start + step) for step in range(3)]])
-        execution.load_tables(compiler.compile(document))
-        for scores in (logits, logits[:, start : start + 3]):
-            result = execution.run(scores, group, temperatures, current_step=0, top_k=1)
-            assert result.top_tokens.item() == start and result.valid_mask.item()
-        with pytest.raises(ValueError, match="token window"):
-            execution.run(logits[:, :2], group, temperatures, current_step=0, top_k=1)
-        execution.reset()

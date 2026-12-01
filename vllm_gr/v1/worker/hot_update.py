@@ -13,7 +13,10 @@ from typing import Any
 import torch
 
 from vllm_gr.config.models import deployment_for, runtime_constraint_table
-from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+from vllm_gr.constraints.versioned_table import (
+    VersionedConstraintTable,
+    current_backend,
+)
 
 
 def _sync(runner: Any) -> None:
@@ -38,7 +41,7 @@ def _load_trie(runner: Any, path: str) -> Any:
         device=torch.device(runner.device),
         vocab_size=runner.model_config.get_vocab_size(),
         dtype=runner.model_config.dtype,
-        max_rows=runner.constraint_backend.info.max_rows,
+        max_rows=current_backend(runner.constraint_backend).info.max_rows,
     )
     return backend
 

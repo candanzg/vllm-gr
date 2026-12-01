@@ -18,7 +18,7 @@ from vllm_gr.constraints.backend import (
     validate_select_inputs,
 )
 from vllm_gr.constraints.scoring import score_selected_tokens
-from vllm_gr.constraints.table import ConstraintTable
+from vllm_gr.constraints.table import ConstraintTable, trie_pair_key, trie_row
 from vllm_gr.constraints.validity import valid_mask_from_counts
 
 
@@ -67,7 +67,8 @@ class CPUConstraintBackend:
                 if not 0 <= a < vocab_size:
                     allowed.append(empty1)
                     continue
-                row = a if trie_ids is None else int(trie_ids[index]) * vocab_size + a
+                trie_id = 0 if trie_ids is None else int(trie_ids[index])
+                row = trie_row(trie_id, vocab_size, a)
                 begin = int(table.prefix1_offsets[row])
                 end = int(table.prefix1_offsets[row + 1])
                 allowed.append(table.prefix1_values[begin:end])
@@ -82,8 +83,8 @@ class CPUConstraintBackend:
             if not (0 <= a < vocab_size and 0 <= b < vocab_size):
                 result.append(empty2)
                 continue
-            row = a if trie_ids is None else int(trie_ids[index]) * vocab_size + a
-            pair_key = row * vocab_size + b
+            trie_id = 0 if trie_ids is None else int(trie_ids[index])
+            pair_key = trie_pair_key(trie_id, vocab_size, a, b)
             position = int(np.searchsorted(table.prefix1_pair_keys, pair_key))
             if (
                 position >= table.prefix1_pair_keys.size

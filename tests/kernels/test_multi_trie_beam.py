@@ -70,7 +70,7 @@ def test_mixed_roots_beam_selection_and_reuse(graph, widths, independent_k):
     gc.collect()
     worker = admission_worker(max_rows=8)
     backend, _ = _upload_cuda_backend(make_tries(), device=worker.device, max_top_k=4, max_rows=8)
-    backend._mark_ready()
+    backend.mark_ready()
     worker.constraint_backend = VersionedConstraintTable(backend, loader=lambda _: backend)
     worker.model_config.enforce_eager = not graph
     update_worker_config(worker, beam_graph_enabled=graph)
@@ -134,7 +134,7 @@ def test_unknown_root_is_rejected_before_registry_allocation():
 def test_multi_trie_expansion_capacity_is_checked_before_allocation():
     worker = admission_worker(max_rows=8)
     backend, _ = _upload_cuda_backend(make_tries(), device=worker.device, max_top_k=4, max_rows=8)
-    backend._mark_ready()
+    backend.mark_ready()
     worker.constraint_backend = VersionedConstraintTable(backend, loader=lambda _: backend)
     with pytest.raises(ValueError, match="constraint backend capacity"):
         get_stage_runner(
@@ -150,7 +150,7 @@ def test_multi_trie_startup_capture_and_request_reuse():
     gc.collect()
     worker = admission_worker(max_rows=8)
     backend, _ = _upload_cuda_backend(make_tries(), device=worker.device, max_top_k=4, max_rows=8)
-    backend._mark_ready()
+    backend.mark_ready()
     worker.constraint_backend = VersionedConstraintTable(backend, loader=lambda _: backend)
     worker.model_config.enforce_eager = False
     update_worker_config(worker, beam_graph_enabled=True)

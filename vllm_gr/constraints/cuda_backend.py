@@ -103,7 +103,7 @@ class CUDAConstraintBackend:
         """Whether admission can use this backend without initialization work."""
         return self._state is _BackendState.READY
 
-    def _tables(self) -> _ConstraintTables:
+    def tables(self) -> _ConstraintTables:
         tables = (
             self._first_token_ids,
             self._prefix1_offsets,
@@ -155,7 +155,7 @@ class CUDAConstraintBackend:
                 raise ValueError(
                     f"CUDA constraint backend requires CUDA logits, got {logits.device}"
                 )
-        tables = self._tables()
+        tables = self.tables()
         trie_kwargs: _TrieArguments = {}
         if self._info.table_metadata.trie_count > 1:
             if metadata.trie_ids is None:
@@ -233,7 +233,7 @@ class CUDAConstraintBackend:
             top_k=metadata.top_k,
         )
 
-    def _select_for_readiness(
+    def select_for_readiness(
         self, logits: torch.Tensor, metadata: ConstraintMetadata
     ) -> ConstraintOutput:
         if self._state is not _BackendState.INITIALIZING:
@@ -242,14 +242,14 @@ class CUDAConstraintBackend:
         assert output is not None
         return output
 
-    def _mark_ready(self) -> None:
+    def mark_ready(self) -> None:
         if self._state is not _BackendState.INITIALIZING:
             raise RuntimeError("only an initializing CUDA constraint backend can become ready")
         self._state = _BackendState.READY
 
     def warmup_stage_topk(self, dtype: torch.dtype) -> None:
         """Warm V2's device-step kernel for every supported candidate-capacity bucket."""
-        device = self._tables()[0].device
+        device = self.tables()[0].device
         vocab_size = (
             self.vocab_slice[1]
             if self.vocab_slice is not None

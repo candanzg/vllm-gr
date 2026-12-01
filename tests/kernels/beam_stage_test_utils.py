@@ -118,7 +118,7 @@ def runtime(
     backend, _ = _upload_cuda_backend(
         make_table(), device=torch.device("cuda"), max_top_k=max(4, top_k), max_rows=4
     )
-    backend._mark_ready()
+    backend.mark_ready()
     worker = SimpleNamespace(
         vllm_config=engine_config(**(gr_options or {})),
         _beam_sessions={"session-0": session},
@@ -166,7 +166,7 @@ def admission_worker(
 ) -> SimpleNamespace:
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend, _ = _upload_cuda_backend(make_table(), device=device, max_top_k=4, max_rows=max_rows)
-    backend._mark_ready()
+    backend.mark_ready()
     workspace = BeamPostprocessWorkspace.allocate(
         max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
         beam_width=4,

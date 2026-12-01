@@ -40,9 +40,7 @@ from vllm_gr.constraints.table import (
     ConstraintTable,
     token_id_window,
 )
-from vllm_gr.ops.cuda.rec_constrained_topk import validate_cuda_sort_capacity
 from vllm_gr.ops.npu.rec_constrained_topk import (
-    MAX_TOP_K,
     NPUConstraintOp,
     resolve_rec_constrained_topk_npu,
 )
@@ -274,6 +272,8 @@ def _upload_cuda_backend(
     max_top_k: int,
     max_rows: int,
 ) -> tuple[CUDAConstraintBackend, tuple[_ReadyCase, ...]]:
+    from vllm_gr.ops.cuda.rec_constrained_topk import validate_cuda_sort_capacity
+
     validate_cuda_sort_capacity(
         table.max_first_degree,
         table.metadata.max_prefix1_degree,
@@ -491,7 +491,7 @@ def _run_device_readiness(
             dtype=torch.float32,
             device=device,
         )
-        output = backend._select_for_readiness(
+        output = backend.select_for_readiness(
             logits,
             ConstraintMetadata(
                 prefix_token_ids=prefixes,
@@ -614,8 +614,11 @@ def load_constraint_backend(
         if device.type != "cuda":
             raise RuntimeError(f"CUDA constraint backend requires a CUDA device, got {device}")
     if backend_kind is ConstraintBackendKind.NPU:
-        if max_top_k > MAX_TOP_K:
-            raise ValueError(f"NPU constraint max_top_k must be <= {MAX_TOP_K}, got {max_top_k}")
+        if max_top_k > MAX_CONSTRAINT_CANDIDATE_WIDTH:
+            raise ValueError(
+                f"NPU constraint max_top_k must be <= {MAX_CONSTRAINT_CANDIDATE_WIDTH}, "
+                f"got {max_top_k}"
+            )
         if device.type != "npu":
             raise RuntimeError(f"NPU constraint backend requires an NPU device, got {device}")
         op = resolve_rec_constrained_topk_npu()
@@ -677,7 +680,7 @@ def load_constraint_backend(
                 dtype=dtype,
                 max_rows=max_rows,
             )
-            backend._mark_ready()
+            backend.mark_ready()
             return backend
         except BaseException:
             backend.close()
@@ -706,7 +709,7 @@ def load_constraint_backend(
             dtype=dtype,
             max_rows=max_rows,
         )
-        npu_backend._mark_ready()
+        npu_backend.mark_ready()
         return npu_backend
     except BaseException:
         npu_backend.close()

@@ -229,7 +229,7 @@ def test_runner_keeps_the_same_wrapper_across_reload() -> None:
     runner = SimpleNamespace(constraint_backend=table, _gr_gpu_stage_runner=owner)
     assert stages.get_stage_runner(runner, object(), hooks_type=CudaStageHooksV1) is owner
     assert owner.backend is runner.constraint_backend
-    assert owner.backend.info is new.info
+    assert owner.backend.current.info is new.info
     assert not hasattr(runner, "_gr_versioned_constraint_table")
 
 
@@ -360,7 +360,7 @@ def test_versioned_table_lazy_expiry_and_default_access(monkeypatch: pytest.Monk
         old, loader=lambda _: new, retention_seconds=10, before_release=release
     )
     table.reload("new", "v2")
-    assert table.info is new.info
+    assert table.current.info is new.info
     now[0] = 109.0
     assert table.get(INITIAL_CONSTRAINT_VERSION) is old
     now[0] = 110.0

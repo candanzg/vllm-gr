@@ -14,7 +14,7 @@ from vllm_gr.constraints.validity import (
 )
 
 
-def _tables() -> tuple[torch.Tensor, ...]:
+def tables() -> tuple[torch.Tensor, ...]:
     table = make_table()
     return (
         torch.from_numpy(np.array(table.first_token_ids, copy=True)),
@@ -25,7 +25,7 @@ def _tables() -> tuple[torch.Tensor, ...]:
 
 
 def test_candidate_counts_cover_all_steps_and_invalid_prefixes() -> None:
-    first_ids, offsets1, pair_keys, offsets2 = _tables()
+    first_ids, offsets1, pair_keys, offsets2 = tables()
     step0 = torch.zeros(2, 1, 1, dtype=torch.int32)
     assert constraint_candidate_counts(
         step0,

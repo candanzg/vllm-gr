@@ -61,8 +61,8 @@ def test_npu_backend_is_not_publicly_callable_until_ready() -> None:
     with pytest.raises(RuntimeError, match="not ready"):
         backend.select(torch.zeros(1, 6), _metadata())
 
-    backend._select_for_readiness(torch.zeros(1, 6), _metadata())  # noqa: SLF001
-    backend._mark_ready()  # noqa: SLF001
+    backend.select_for_readiness(torch.zeros(1, 6), _metadata())
+    backend.mark_ready()
     output = backend.select(torch.zeros(1, 6), _metadata())
     assert output.token_ids.dtype == torch.int32
 
@@ -74,7 +74,7 @@ def test_npu_backend_derives_validity_without_reading_logprob_values() -> None:
             torch.tensor([[0.0, INVALID_LOGIT, INVALID_LOGIT]]),
         )
 
-    output = _backend(op)._select_for_readiness(  # noqa: SLF001
+    output = _backend(op).select_for_readiness(
         torch.zeros(1, 6),
         _metadata(step=1, top_k=3),
     )
@@ -117,7 +117,7 @@ def test_npu_backend_rejects_raw_operator_contract_errors(
 ) -> None:
     backend = _backend(bad_op)
     with pytest.raises(RuntimeError, match=message):
-        backend._select_for_readiness(torch.zeros(1, 6), _metadata())  # noqa: SLF001
+        backend.select_for_readiness(torch.zeros(1, 6), _metadata())
 
 
 def test_npu_backend_passes_the_six_tensors_and_exact_attributes() -> None:
@@ -128,7 +128,7 @@ def test_npu_backend_passes_the_six_tensors_and_exact_attributes() -> None:
         return torch.zeros(1, 2, dtype=torch.int32), torch.zeros(1, 2)
 
     backend = _backend(op)
-    backend._select_for_readiness(torch.zeros(1, 6), _metadata(step=2))  # noqa: SLF001
+    backend.select_for_readiness(torch.zeros(1, 6), _metadata(step=2))
     args = captured["args"]
     assert len(args) == 13
     prefixes = args[1]

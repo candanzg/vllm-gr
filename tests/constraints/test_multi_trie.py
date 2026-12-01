@@ -156,7 +156,7 @@ def test_checked_backends_share_root_defaults_and_range_errors(count: int, mode:
         )
     else:
         backend, _ = _upload_cuda_backend(table, device=device, max_top_k=2, max_rows=1)
-        backend._mark_ready()
+        backend.mark_ready()
     logits = torch.arange(6, dtype=torch.float16, device=device).reshape(1, 6)
     try:
         for root in (None, 0, count - 1, -1, count):
@@ -173,7 +173,7 @@ def test_checked_backends_share_root_defaults_and_range_errors(count: int, mode:
                     tokens, scores, valid, _ = rec_constrained_topk_cuda(
                         logits,
                         metadata.prefix_token_ids,
-                        *backend._tables(),
+                        *backend.tables(),
                         metadata.temperatures,
                         metadata.current_step,
                         metadata.top_k,
@@ -224,7 +224,7 @@ def test_worker_unchecked_selection_skips_public_validation(
     backend, _ = _upload_cuda_backend(
         make_tries(), device=torch.device("cuda"), max_top_k=2, max_rows=1
     )
-    backend._mark_ready()
+    backend.mark_ready()
     tokens = torch.empty((1, 2), dtype=torch.int32, device="cuda")
     scores = torch.empty((1, 2), dtype=torch.float32, device="cuda")
     valid = torch.empty((1, 2), dtype=torch.bool, device="cuda")

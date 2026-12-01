@@ -69,10 +69,8 @@
     "tests/ci/test_level_policy.py::test_canonical_nodeid_keeps_class_and_removes_parameter_suffix": "l1",
     "tests/ci/test_level_policy.py::test_cascade_gpu_specification_partitions_full_parameter_matrix": "l1",
     "tests/ci/test_level_policy.py::test_cpu_npu_and_gpu_parameters_have_exclusive_levels": "l1",
-    "tests/ci/test_level_policy.py::test_default_device_collection_does_not_probe_runtime": "l1",
     "tests/ci/test_level_policy.py::test_hook_assigns_markers_before_pytest_m_filter": "l1",
     "tests/ci/test_level_policy.py::test_npu_case_specification_partitions_full_parameter_matrix": "l1",
-    "tests/ci/test_level_policy.py::test_runtime_option_and_default_device_are_classified": "l1",
     "tests/ci/test_level_policy.py::test_strict_hook_accepts_explicit_level_and_rejects_conflict": "l1",
     "tests/ci/test_level_policy.py::test_strict_hook_rejects_unclassified_and_normal_pytest_allows_it": "l1",
     "tests/ci/test_level_policy.py::test_unknown_nodes_and_explicit_errors": "l1",
@@ -167,42 +165,6 @@
     "tests/constraints/test_constraint_table_compiler.py::test_validate_resource_tables_passes_valid_resource": "l1",
     "tests/constraints/test_constraint_table_compiler.py::test_validate_resource_tables_rejects_derived_degree_mismatch": "l1",
     "tests/constraints/test_constraint_table_compiler.py::test_validate_resource_tables_rejects_dtype_corruption": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_execution_keeps_legal_logprob_at_padding_sentinel_magnitude": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_load_tables_copies_to_device_tensors": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_load_tables_idempotent_same_digest": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_load_tables_rejects_different_digest": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_load_tables_validates_resource": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_npu_adapter_fails_explicitly_when_op_unavailable": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_npu_adapter_not_loaded_fails": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_npu_adapter_passes_arguments_and_normalizes_dtype": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_npu_default_device_falls_back_without_crash": {
-      "rules": [
-        {
-          "level": "l1",
-          "when": {
-            "eq": "cpu",
-            "ref": "params.device_class"
-          }
-        },
-        {
-          "level": "l2",
-          "when": {
-            "eq": "accelerator",
-            "ref": "params.device_class"
-          }
-        }
-      ]
-    },
-    "tests/constraints/test_constraint_table_execution.py::test_npu_default_device_prefers_npu": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_padding_validity_is_structural": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_reset_allows_reload_with_new_digest": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_run_before_load_fails": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_run_rejects_non_contiguous_output": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_run_rejects_wrong_output_row_count": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_run_step0_prefill_returns_expected_shape": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_run_step1_decode_returns_expected_shape": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_run_wide_degree_takes_bucketed_path": "l1",
-    "tests/constraints/test_constraint_table_execution.py::test_tensor_result_validates_shape": "l1",
     "tests/constraints/test_cpu_backend.py::test_cpu_backend_empty_prefix_and_pair_alias_are_padding_only": "l1",
     "tests/constraints/test_cpu_backend.py::test_cpu_backend_nan_candidate_never_wins_topk": "l1",
     "tests/constraints/test_cpu_backend.py::test_cpu_backend_normalizes_over_shared_logits_window_before_topk": "l1",
@@ -1670,9 +1632,6 @@
     "tests/platforms/test_builtin_integrations.py::test_cuda_runtime_patch_is_noop": "l1",
     "tests/platforms/test_builtin_integrations.py::test_npu_integration_lazily_returns_platform_modules": "l1",
     "tests/platforms/test_builtin_integrations.py::test_npu_runtime_patches_preserve_order_and_sum_counts": "l1",
-    "tests/platforms/test_constrained_topk_execution.py::test_cuda_integration_returns_cuda_execution_and_preserves_device": "l1",
-    "tests/platforms/test_constrained_topk_execution.py::test_npu_integration_creates_independent_instances": "l1",
-    "tests/platforms/test_constrained_topk_execution.py::test_npu_integration_passes_device": "l1",
     "tests/platforms/test_import_isolation.py::test_platform_package_and_builtins_do_not_load_hardware_modules": "l1",
     "tests/platforms/test_runtime_versions.py::test_ascend_environment_checks_active_triton_backend": "l1",
     "tests/platforms/test_runtime_versions.py::test_ascend_environment_rejects_overwritten_triton_namespace": "l1",

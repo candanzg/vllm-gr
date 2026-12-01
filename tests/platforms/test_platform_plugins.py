@@ -422,7 +422,7 @@ def test_external_canonical_table_load_and_reload(
         metadata = ConstraintMetadata(torch.zeros((1, 3), dtype=torch.int32), torch.ones(1), 0, 2)
         assert set(first.select(torch.arange(6).view(1, 6).float(), metadata).token_ids[0].tolist()) == {1, 3}
         versions.reload(str(path), "v2")
-        assert versions.get() is not first and versions.info.table_metadata.artifact_digest == digest
+        assert versions.get() is not first and versions.get().info.table_metadata.artifact_digest == digest
 
         original = versions.get()
         from unittest.mock import Mock

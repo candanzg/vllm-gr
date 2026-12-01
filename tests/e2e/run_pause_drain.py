@@ -21,8 +21,8 @@ from typing import Any
 def install_probes() -> None:
     from vllm.v1.engine.core import EngineCoreProc
 
-    from vllm_gr.v1.worker import model_runner_patch
     from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import GPUBeamStageRunner
+    from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
 
     if getattr(GPUBeamStageRunner.execute, "_pause_drain_probe", False):
         return
@@ -69,26 +69,17 @@ def install_probes() -> None:
         return resume(self, *args, **kwargs)
 
     EngineCoreProc.resume_scheduler = traced_resume
-    install = model_runner_patch.install_worker_utility_hooks
+    native = CudaGRWorker.reload_weights
 
-    @wraps(install)
-    def install_worker(worker_cls: Any) -> None:
-        install(worker_cls)
-        native = worker_cls.reload_weights
-        if getattr(native, "_pause_drain_probe", False):
-            return
+    @wraps(native)
+    def reload_weights(self: Any, *args: Any, **kwargs: Any) -> Any:
+        record("reload_begin")
+        result = native(self, *args, **kwargs)
+        record("reload_complete")
+        return result
 
-        @wraps(native)
-        def reload_weights(self: Any, *args: Any, **kwargs: Any) -> Any:
-            record("reload_begin")
-            result = native(self, *args, **kwargs)
-            record("reload_complete")
-            return result
-
-        setattr(reload_weights, "_pause_drain_probe", True)
-        worker_cls.reload_weights = reload_weights
-
-    model_runner_patch.install_worker_utility_hooks = install_worker
+    setattr(reload_weights, "_pause_drain_probe", True)
+    CudaGRWorker.reload_weights = reload_weights
     setattr(delayed_stage, "_pause_drain_probe", True)
 
 

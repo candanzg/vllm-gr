@@ -52,7 +52,7 @@ def prepare(
         prefix2_values=second_values,
         info=SimpleNamespace(table_metadata=metadata),
     )
-    backend._mark_ready()
+    backend.mark_ready()
     weight = torch.empty((vocab, 1), dtype=dtype, device="cuda")
     head = StreamingConstrainedHead(
         weight, backend, 16, min(slice_cols, vocab), ProjectionSliceWorkspace(weight.device)
@@ -311,7 +311,7 @@ def test_head_slice_matches_native_gemm(dtype: torch.dtype, head_dtype: torch.dt
         _table_for_reload(8, vocab), device=device, max_top_k=4, max_rows=4
     )
     backend.vocab_slice = None
-    backend._mark_ready()
+    backend.mark_ready()
 
     def sample_decode(streaming: bool) -> tuple[torch.Tensor, ...]:
         owner = runtime(dtype, gr_options={"head_slice": 8192 if streaming else 0})
@@ -382,7 +382,7 @@ def test_streamed_sampling_rebuilds_after_same_manager_reload(
             max_rows=4,
         )
         backend.vocab_slice = None
-        backend._mark_ready()
+        backend.mark_ready()
         return backend
 
     original = load(2)
@@ -391,7 +391,7 @@ def test_streamed_sampling_rebuilds_after_same_manager_reload(
     prewarm = streaming.prewarm_streaming_constrained_head
 
     def record_warmup(worker: Any, backend: Any, top_k: int) -> None:
-        assert manager.current == INITIAL_CONSTRAINT_VERSION
+        assert manager.version == INITIAL_CONSTRAINT_VERSION
         assert manager.get() is original and backend is replacement
         prewarm(worker, backend, top_k)
         warmed.append(_streaming_kernel_cache_sizes())
@@ -492,7 +492,7 @@ def test_catalog_cardinality_only_reuses_streaming_kernels(monkeypatch: pytest.M
             _table_for_reload(degree, vocab, first_count), device=device, max_top_k=k, max_rows=16
         )
         backend.vocab_slice = None
-        backend._mark_ready()
+        backend.mark_ready()
         try:
             head = StreamingConstrainedHead.for_worker(runner, backend, rows, k)
             assert head is not None and head.candidate_columns == 8
@@ -589,7 +589,7 @@ def test_multi_trie_reload_warms_mixed_selectors_and_device_steps(
             _multi_trie_reload_table(degree, vocab), device=device, max_top_k=k, max_rows=rows
         )
         table.vocab_slice = None
-        table._mark_ready()
+        table.mark_ready()
         return table
 
     old, replacement = load(2), load(8)

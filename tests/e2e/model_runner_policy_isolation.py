@@ -108,7 +108,7 @@ class PolicyWorkerExtension:
             }
             if inputs is not None
             else {},
-            "backend_rows": runner.constraint_backend.info.max_rows,
+            "backend_rows": runner.constraint_backend.current.info.max_rows,
             "owner_closed": owner is None or owner.closed,
             "native_requests": states.num_reqs if states is not None else len(runner.requests),
             "pending_native_output": getattr(runner, "execute_model_state", None) is not None,

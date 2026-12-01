@@ -65,7 +65,7 @@ def upload_npu_tries(
         max_rows=16,
         enable_npu_stage_vocab=compact,
     )
-    backend._mark_ready()  # noqa: SLF001
+    backend.mark_ready()
     return backend
 
 
@@ -232,7 +232,7 @@ def test_union_stage_vocabulary_contains_every_root_and_keeps_separate_edges(
         owned = vocab.owned_tensors()
         expected = sum(t.untyped_storage().nbytes() for t in owned.values())
         assert loader._unique_storage_bytes(owned) == expected  # noqa: SLF001
-        canonical = [tensor for root in range(3) for tensor in backend._tables(root)]  # noqa: SLF001
+        canonical = [tensor for root in range(3) for tensor in backend.tables(root)]
         assert backend.info.device_memory_bytes == expected + sum(
             t.untyped_storage().nbytes() for t in canonical
         )
@@ -255,7 +255,7 @@ def test_readiness_covers_every_root_and_both_projection_domains(
         max_rows=2,
         enable_npu_stage_vocab=True,
     )
-    original = backend._select_for_readiness  # noqa: SLF001
+    original = backend.select_for_readiness
 
     def observe(logits: torch.Tensor, metadata: ConstraintMetadata) -> ConstraintOutput:
         assert metadata.trie_ids is not None
@@ -264,7 +264,7 @@ def test_readiness_covers_every_root_and_both_projection_domains(
 
     monkeypatch.setattr(
         NPUConstraintBackend,
-        "_select_for_readiness",
+        "select_for_readiness",
         lambda self, logits, metadata: observe(logits, metadata),
     )
     try:

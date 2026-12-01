@@ -10,6 +10,7 @@ from typing import Any
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.config.parser import gr_config_to_mapping
+from vllm_gr.constraints.versioned_table import current_backend
 from vllm_gr.platforms.identity import qualified_class_name
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
     gr = GRConfig.from_vllm_config(config)
     if getattr(runner, "_gr_loaded_config", gr) != gr:
         raise RuntimeError("GR configuration changed after model initialization")
-    backend = getattr(runner, "constraint_backend", None)
+    backend = current_backend(getattr(runner, "constraint_backend", None))
     metadata = getattr(getattr(backend, "info", None), "table_metadata", None)
     execution = getattr(runner, "_gr_attention_execution", None)
     return {

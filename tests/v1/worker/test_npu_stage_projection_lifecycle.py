@@ -272,7 +272,7 @@ def test_unsupported_worker_never_requests_compact_vocab_or_installs_projection(
         return
     load(runner)
     assert runner.constraint_backend.get() is lifecycle.backends[-1]
-    assert runner.constraint_backend.stage_vocab is None
+    assert runner.constraint_backend.current.stage_vocab is None
     assert getattr(runner, "_gr_npu_stage_projection", None) is None
     assert "_get_logits" not in vars(runner.model.logits_processor)
     hidden = torch.ones(2, 8)

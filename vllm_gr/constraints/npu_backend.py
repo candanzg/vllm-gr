@@ -84,7 +84,7 @@ class NPUConstraintBackend:
     def stage_vocab(self) -> NPUStageVocab | None:
         return self._stage_vocab
 
-    def _tables(self, trie_id: int = 0) -> tuple[torch.Tensor, ...]:
+    def tables(self, trie_id: int = 0) -> tuple[torch.Tensor, ...]:
         tables = (
             self._first_token_ids,
             self._prefix1_offsets,
@@ -129,7 +129,7 @@ class NPUConstraintBackend:
                 if stage_vocab is not None
                 else None,
             )
-        tables = self._tables(trie_id)
+        tables = self.tables(trie_id)
         op_tables = stage_vocab.tables_for_trie(trie_id) if stage_vocab is not None else tables
         if self._op is None:
             raise RuntimeError("NPU constraint backend is closed")
@@ -265,7 +265,7 @@ class NPUConstraintBackend:
         )
         return self._select_rows(logits, unrooted, trie_ids)
 
-    def _select_for_readiness(
+    def select_for_readiness(
         self,
         logits: torch.Tensor,
         metadata: ConstraintMetadata,
@@ -274,7 +274,7 @@ class NPUConstraintBackend:
             raise RuntimeError("NPU readiness can only run while initializing")
         return self._select_checked(logits, metadata)
 
-    def _mark_ready(self) -> None:
+    def mark_ready(self) -> None:
         if self._state is not _BackendState.INITIALIZING:
             raise RuntimeError("only an initializing NPU constraint backend can become ready")
         self._state = _BackendState.READY

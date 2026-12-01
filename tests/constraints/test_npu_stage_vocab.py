@@ -152,7 +152,7 @@ def _backend(
         op=op,
         stage_vocab=vocab,
     )
-    backend._mark_ready()  # noqa: SLF001
+    backend.mark_ready()
     return backend
 
 

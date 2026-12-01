@@ -111,11 +111,11 @@ class CUDAConstraintBackend:
     def candidate_capacity(self, top_k: int) -> int:
         """Power-of-two capacity covering each row's maximum legal fanout."""
         info = self.info.table_metadata
-        root_degree = self._max_first_degree if info.trie_count > 1 else self._tables()[0].numel()
+        root_degree = self._max_first_degree if info.trie_count > 1 else self.tables()[0].numel()
         degree = max(top_k, root_degree, info.max_prefix1_degree, info.max_prefix2_degree, 1)
         return 1 << (degree - 1).bit_length()
 
-    def _tables(self) -> _ConstraintTables:
+    def tables(self) -> _ConstraintTables:
         tables = (
             self._first_token_ids,
             self._prefix1_offsets,
@@ -167,7 +167,7 @@ class CUDAConstraintBackend:
                 raise ValueError(
                     f"CUDA constraint backend requires CUDA logits, got {logits.device}"
                 )
-        tables = self._tables()
+        tables = self.tables()
         trie_kwargs: _TrieArguments = {}
         if self._info.table_metadata.trie_count > 1:
             if metadata.trie_ids is None:
@@ -245,7 +245,7 @@ class CUDAConstraintBackend:
             top_k=metadata.top_k,
         )
 
-    def _select_for_readiness(
+    def select_for_readiness(
         self, logits: torch.Tensor, metadata: ConstraintMetadata
     ) -> ConstraintOutput:
         if self._state is not _BackendState.INITIALIZING:
@@ -254,14 +254,14 @@ class CUDAConstraintBackend:
         assert output is not None
         return output
 
-    def _mark_ready(self) -> None:
+    def mark_ready(self) -> None:
         if self._state is not _BackendState.INITIALIZING:
             raise RuntimeError("only an initializing CUDA constraint backend can become ready")
         self._state = _BackendState.READY
 
     def warmup_stage_topk(self, dtype: torch.dtype) -> None:
         """Warm V2's device-step kernel for every supported candidate-capacity bucket."""
-        device = self._tables()[0].device
+        device = self.tables()[0].device
         vocab_size = (
             self.vocab_slice[1]
             if self.vocab_slice is not None
@@ -392,7 +392,7 @@ class CUDAConstraintBackend:
         select_constrained_slices_cuda_out(
             tiles,
             metadata.prefix_token_ids,
-            self._tables(),
+            self.tables(),
             metadata.temperatures,
             metadata.current_step,
             metadata.top_k,

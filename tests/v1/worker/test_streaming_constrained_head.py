@@ -111,7 +111,7 @@ def test_prewarm_oom_rejects_publication_and_closes_candidate(
     prewarm.assert_called_once_with(worker, candidate, 4)
     candidate.close.assert_called_once()
     old.close.assert_not_called()
-    assert manager.current == INITIAL_CONSTRAINT_VERSION and manager.get() is old
+    assert manager.version == INITIAL_CONSTRAINT_VERSION and manager.get() is old
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

@@ -16,7 +16,11 @@ def install_probes() -> None:
     import torch
 
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-    from vllm_gr.v1.worker import model_runner_patch
+    from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
+
+    native = CudaGRWorker.reload_weights
+    if getattr(native, "_test_memory_probe", False):
+        return
 
     def sample(event: str, table: Any = None, **extra: Any) -> None:
         torch.accelerator.synchronize()
@@ -32,59 +36,47 @@ def install_probes() -> None:
         )
         if table is not None:
             record.update(
-                version=table.current,
+                version=table.version,
                 versions=len(table.tables),
                 table_bytes=sum(b.info.device_memory_bytes for b in table.tables.values()),
             )
         with Path(os.environ["GR_RELOAD_MEMORY_LOG"]).open("a") as log:
             log.write(json.dumps(record) + "\n")
 
-    original_install = model_runner_patch.install_worker_utility_hooks
-
-    def install(worker_cls: Any) -> None:
-        original_install(worker_cls)
-        native = worker_cls.reload_weights
-        if getattr(native, "_test_memory_probe", False):
-            return
-
-        @wraps(native)
-        def reload_weights(self: Any, *args: Any, **kwargs: Any) -> Any:
-            torch.accelerator.synchronize()
-            torch.accelerator.reset_peak_memory_stats()
-            cache_mode = os.environ.get("GR_RELOAD_HEAD_CACHE")
-            head = self.model_runner.get_model().lm_head if cache_mode else None
+    @wraps(native)
+    def reload_weights(self: Any, *args: Any, **kwargs: Any) -> Any:
+        torch.accelerator.synchronize()
+        torch.accelerator.reset_peak_memory_stats()
+        cache_mode = os.environ.get("GR_RELOAD_HEAD_CACHE")
+        head = self.model_runner.get_model().lm_head if cache_mode else None
+        if cache_mode == "sliced":
+            cache = head._sliced_weight
+        elif cache_mode == "transposed":
+            cache = head._gr_unconstrained_head_layout[0]
+        sample("weight_before")
+        result = native(self, *args, **kwargs)
+        extra = {}
+        if cache_mode:
             if cache_mode == "sliced":
-                cache = head._sliced_weight
-            elif cache_mode == "transposed":
-                cache = head._gr_unconstrained_head_layout[0]
-            sample("weight_before")
-            result = native(self, *args, **kwargs)
-            extra = {}
-            if cache_mode:
-                if cache_mode == "sliced":
-                    assert head._sliced_weight is cache
-                    offset, _, rank_start, _ = head._sliced_cache_key
-                    start = max(offset - rank_start, 0) - head._sliced_rel_start
-                    expected = head.weight[start : start + cache.shape[0]]
-                else:
-                    from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
-                        _get_unconstrained_head_layout,
-                    )
-
-                    assert _get_unconstrained_head_layout(self.model_runner)[0] is cache
-                    expected = head.weight.T
-                torch.testing.assert_close(cache, expected, rtol=0, atol=0)
-                assert not any("_sliced" in name for name, _ in head.named_parameters())
-                extra["cache"] = dict(
-                    mode=cache_mode, pointer=cache.data_ptr(), matches_weight=True
+                assert head._sliced_weight is cache
+                offset, _, rank_start, _ = head._sliced_cache_key
+                start = max(offset - rank_start, 0) - head._sliced_rel_start
+                expected = head.weight[start : start + cache.shape[0]]
+            else:
+                from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
+                    _get_unconstrained_head_layout,
                 )
-            sample("weight_after", **extra)
-            return result
 
-        setattr(reload_weights, "_test_memory_probe", True)
-        worker_cls.reload_weights = reload_weights
+                assert _get_unconstrained_head_layout(self.model_runner)[0] is cache
+                expected = head.weight.T
+            torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+            assert not any("_sliced" in name for name, _ in head.named_parameters())
+            extra["cache"] = dict(mode=cache_mode, pointer=cache.data_ptr(), matches_weight=True)
+        sample("weight_after", **extra)
+        return result
 
-    model_runner_patch.install_worker_utility_hooks = install
+    setattr(reload_weights, "_test_memory_probe", True)
+    CudaGRWorker.reload_weights = reload_weights
     from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 
     original_replay = BeamDecodeGraph.replay
@@ -123,7 +115,7 @@ def install_probes() -> None:
         if len(self.tables) < count:
             sample("trie_expired", self)
             # One final diagnostic flush; normal cycles never empty the allocator.
-            if self.current == f"cycle-{os.environ['GR_RELOAD_MEMORY_CYCLES']}":
+            if self.version == f"cycle-{os.environ['GR_RELOAD_MEMORY_CYCLES']}":
                 torch.accelerator.empty_cache()
                 sample("trie_allocator_flush", self)
         return result

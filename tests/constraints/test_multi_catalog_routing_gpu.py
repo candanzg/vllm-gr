@@ -10,7 +10,7 @@ import msgspec
 import pytest
 import torch
 
-from tests.constraints.test_multi_trie import SIDS, make_tries
+from tests.constraints.test_multi_catalog import SIDS, make_tries
 from tests.helpers.beam_requests import make_multi_batch_request
 from tests.helpers.gr_config import update_worker_config
 from tests.kernels.beam_stage_test_utils import (
@@ -25,7 +25,10 @@ from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import get_stage_runner
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+pytestmark = [
+    pytest.mark.gpu_test,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable"),
+]
 
 
 def root_dispatch(stage, roots, widths=None, factors=None):

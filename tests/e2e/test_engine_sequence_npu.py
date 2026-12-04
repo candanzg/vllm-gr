@@ -30,19 +30,15 @@ from typing import Any
 import pytest
 import torch
 
-try:
-    import torch_npu  # noqa: F401
-except ImportError:
-    pytest.skip("torch-npu is not installed", allow_module_level=True)
-
-if not hasattr(torch, "npu") or not torch.npu.is_available():
-    pytest.skip("Ascend NPU is unavailable", allow_module_level=True)
-
-from tests.e2e.test_onerec_v1_npu_e2e import (  # noqa: E402
-    _build_constraint_artifact,
-    _prompt_tokens,
+from tests.helpers.npu import require_npu
+from tests.helpers.onerec_npu import (
+    build_constraint_artifact as _build_constraint_artifact,
 )
-from tests.helpers.paths import REPO_ROOT  # noqa: E402
+from tests.helpers.onerec_npu import prompt_tokens as _prompt_tokens
+from tests.helpers.paths import REPO_ROOT
+
+require_npu(allow_module_level=True)
+
 from vllm_gr.ops.npu import beam_ops  # noqa: E402
 
 assert beam_ops.is_available(), f"NPU Beam operators are required: {beam_ops.unavailable_reason()}"
@@ -50,7 +46,7 @@ assert beam_ops.is_available(), f"NPU Beam operators are required: {beam_ops.una
 pytestmark = pytest.mark.npu_test
 
 _WIDTH = 32
-_MODULE = "tests.e2e.test_npu_engine_sequence_st"
+_MODULE = "tests.e2e.test_engine_sequence_npu"
 
 
 def _attention_report(model: Any) -> list[str]:
@@ -234,7 +230,7 @@ def test_npu_gr_and_ordinary_engines_in_one_process(tmp_path: Path) -> None:
         VLLM_USE_V2_MODEL_RUNNER="0",
         VLLM_ENABLE_V1_MULTIPROCESSING="0",
     )
-    command = [sys.executable, "-m", "tests.e2e.test_npu_engine_sequence_st", str(tmp_path)]
+    command = [sys.executable, "-m", "tests.e2e.test_engine_sequence_npu", str(tmp_path)]
     with subprocess.Popen(command, cwd=REPO_ROOT, env=env, start_new_session=True) as process:
         try:
             assert process.wait(timeout=2300) == 0, "NPU engine sequence subprocess failed"

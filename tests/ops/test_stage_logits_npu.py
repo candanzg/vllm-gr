@@ -20,6 +20,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 from tests.helpers.gr_config import set_deployment
+from tests.helpers.npu import require_npu
 from vllm_gr.v1.worker.npu.stage_projection import (
     NPUStageProjection,
     can_install_npu_stage_projection,
@@ -44,7 +45,7 @@ def cpu_embedding_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _make_logits_processor(vocab_size: int) -> LogitsProcessor:
     # vLLM 0.30 CustomOps read the current config at construction time (same
-    # pattern as tests/ops/test_sliced_logits.py::_native_processor).
+    # pattern as tests/ops/test_sliced_logits_gpu.py::_native_processor).
     with set_current_vllm_config(VllmConfig()):
         return LogitsProcessor(vocab_size)
 
@@ -113,6 +114,7 @@ def _install(ctx: Any) -> NPUStageProjection:
     return projection
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("scale,soft_cap", [(1.0, None), (0.7, None), (1.0, 13.0), (0.7, 13.0)])
 def test_three_stage_projection_preserves_original_processor_semantics(
@@ -226,6 +228,94 @@ def test_stage_projection_routes_replicated_mode_under_ascend_dispatch(
         projection.close()
 
 
+@pytest.mark.npu_test
+@pytest.mark.l2
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_npu_stage_projection_forward_matches_ascend_full_head_on_device(
+    context: Any, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    """Real Ascend tensors: each stage slice equals the full Ascend projection.
+
+    The reference is the same AscendLogitsProcessor with no active stage plan,
+    so scaling and soft capping are whatever the vendor forward applies. Only
+    the projection inputs differ, which isolates the stage-local head.
+    """
+    require_npu()
+    pytest.importorskip("vllm_ascend")
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.custom_op import op_registry_oot
+    from vllm_ascend.ops.vocab_parallel_embedding import (
+        AscendLogitsProcessor,
+        VocabParallelMode,
+    )
+
+    device = torch.device("npu")
+    ids = tuple(stage_ids.to(device) for stage_ids in context.ids)
+    generator = torch.Generator().manual_seed(41)
+    head = SimpleNamespace(
+        weight=torch.randn(384, 8, generator=generator).to(device=device, dtype=dtype),
+        bias=torch.randn(384, generator=generator).to(device=device, dtype=dtype),
+        quant_method=UnquantizedEmbeddingMethod(),
+        tp_size=1,
+        parallel_mode=VocabParallelMode.REPLICATED,
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setitem(op_registry_oot, "LogitsProcessor", AscendLogitsProcessor)
+        with set_current_vllm_config(VllmConfig()):
+            processor = LogitsProcessor(384)
+    assert isinstance(processor, AscendLogitsProcessor)
+    processor.scale, processor.soft_cap = 0.7, 13.0
+    plan = SimpleNamespace(execution=SimpleNamespace(stage_index=0, num_execution_rows=2))
+    runner = SimpleNamespace(
+        model=SimpleNamespace(lm_head=head, modules=lambda: iter([processor])),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+            lora_config=None,
+            speculative_config=None,
+        ),
+        lora_config=None,
+        _gr_npu_stage_plan=plan,
+        _gr_npu_stage_runner=SimpleNamespace(pending_plan=None),
+    )
+    backend = SimpleNamespace(
+        stage_vocab=SimpleNamespace(vocab_size=128, stage_token_ids=ids),
+        info=SimpleNamespace(table_metadata=SimpleNamespace(vocab_size=384)),
+    )
+    projection = install_npu_stage_projection(runner, backend)
+    assert projection is not None
+    hidden = (torch.arange(16, dtype=torch.float32).reshape(2, 8) / 20).to(
+        device=device, dtype=dtype
+    )
+    tolerance = 2e-2 if dtype is torch.bfloat16 else 1e-4
+    try:
+        full = processor.forward(head, hidden, head.bias)
+        assert full.shape == (2, 384) and full.dtype == dtype
+        # Only the deliberate full-head reference call above may fall back.
+        fallbacks = dict(projection.fallback_counts)
+        assert fallbacks == {"no_active_stage": 1}
+        runner._gr_npu_stage_runner = SimpleNamespace(pending_plan=plan)
+        for stage, stage_ids in enumerate(ids):
+            plan.execution.stage_index = stage
+            actual = processor.forward(head, hidden, head.bias)
+            count = stage_ids.numel()
+            assert actual.shape == (2, 128) and actual.dtype == dtype
+            expected = full.index_select(1, stage_ids)
+            torch.testing.assert_close(
+                actual[:, :count].cpu(), expected.cpu(), rtol=tolerance, atol=tolerance
+            )
+            torch.testing.assert_close(
+                actual[:, count:].cpu(),
+                torch.zeros(2, 128 - count, dtype=dtype),
+                rtol=0,
+                atol=0,
+            )
+        assert projection.projection_counts == [1, 1, 1]
+        assert dict(projection.fallback_counts) == fallbacks
+    finally:
+        projection.close()
+
+
+@pytest.mark.cpu_test
 def test_steady_state_reuses_prepared_weights(
     context: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -247,6 +337,7 @@ def test_steady_state_reuses_prepared_weights(
     assert projection.projection_counts == [2, 2, 2]
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("sid_domain", [False, True])
 def test_skip_gather_is_forwarded_for_compact_and_fallback_projection(
     context: Any, sid_domain: bool
@@ -274,6 +365,7 @@ def test_skip_gather_is_forwarded_for_compact_and_fallback_projection(
     assert calls == [True, True]
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "case,reason",
     [
@@ -328,6 +420,7 @@ def test_inactive_or_unsupported_dispatch_uses_original_full_projection(
     assert projection.snapshot()["fallback_counts"] == {reason: 1}
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "case",
     [
@@ -401,6 +494,7 @@ def test_install_rejects_unsupported_configs_without_changing_processor(
         assert not can_install_npu_stage_projection(ctx.runner)
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("previous_instance_method", [False, True])
 @pytest.mark.parametrize("previous_window", [False, True])
 def test_close_is_idempotent_and_restores_processor_state(
@@ -429,6 +523,7 @@ def test_close_is_idempotent_and_restores_processor_state(
     assert not projection.snapshot()["enabled"]
 
 
+@pytest.mark.cpu_test
 def test_close_then_install_new_owner_uses_reloaded_weights(context: Any) -> None:
     ctx = context
     original = ctx.processor._get_logits
@@ -464,6 +559,7 @@ def test_close_then_install_new_owner_uses_reloaded_weights(context: Any) -> Non
     )
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("value,enabled", [(None, True), (True, True), (False, False)])
 def test_automatic_stage_projection_can_be_explicitly_disabled(
     context: Any, monkeypatch: pytest.MonkeyPatch, value: bool | None, enabled: bool
@@ -502,6 +598,7 @@ def _assert_current_stage_logits(ctx: Any) -> None:
         )
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("replace_tensors", [False, True])
 @pytest.mark.parametrize("install_in_inference_mode", [False, True])
 def test_runner_reload_refreshes_cached_weights_and_bias_without_replacing_buffers(
@@ -606,6 +703,7 @@ def _streaming_worker(ctx: Any, *, fail_at: str | None = None) -> Any:
     return Worker()
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_worker_multiple_chunks_refresh_only_after_native_finish(
     context: Any, checkpoint: bool
@@ -641,6 +739,7 @@ def test_worker_multiple_chunks_refresh_only_after_native_finish(
     )
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("failure", ["start", "chunk", "finish"])
 def test_failed_worker_update_cannot_serve_partial_weights(context: Any, failure: str) -> None:
     ctx = context
@@ -670,6 +769,7 @@ def test_failed_worker_update_cannot_serve_partial_weights(context: Any, failure
         ctx.processor.forward(ctx.head, ctx.hidden, ctx.head.bias)
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "replacement", ["weight_shape", "weight_dtype", "bias_removed", "bias_added"]
 )
@@ -703,6 +803,7 @@ def test_successful_but_incompatible_reload_uses_current_full_projection(
     assert not owner.snapshot()["update_failed"]
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("closed_owner", [False, True])
 def test_weight_update_hooks_preserve_native_behavior_without_active_projection(
     context: Any, closed_owner: bool
@@ -737,9 +838,7 @@ def test_weight_update_hooks_preserve_native_behavior_without_active_projection(
 def test_npu_hot_update_refreshes_inference_buffers_at_native_boundary(
     context: Any, update_api: str
 ) -> None:
-    pytest.importorskip("torch_npu")
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
-        pytest.skip("Ascend NPU is not available")
+    require_npu()
     ctx = context
     ctx.head.weight = ctx.head.weight.to("npu")
     ctx.head.bias = ctx.head.bias.to("npu")
@@ -785,6 +884,7 @@ def _install_sid(ctx: Any) -> tuple[NPUStageProjection, Any]:
     return owner, vocab
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("use_bias", [False, True])
 def test_sid_projection_preserves_stage_scores_padding_and_ordinary_fallback(
     context: Any, use_bias: bool
@@ -821,6 +921,7 @@ def test_sid_projection_preserves_stage_scores_padding_and_ordinary_fallback(
     torch.testing.assert_close(ctx.processor.forward(ctx.head, ctx.hidden, ctx.head.bias), full)
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_sid_projection_reuses_transactional_weight_cache_refresh(
     context: Any, checkpoint: bool
@@ -847,6 +948,7 @@ def test_sid_projection_reuses_transactional_weight_cache_refresh(
     assert owner.snapshot()["weights_valid"]
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("reason", ["disabled", "lora", "quantized"])
 def test_sid_projection_remains_optional_for_ineligible_or_disabled_models(
     context: Any, monkeypatch: pytest.MonkeyPatch, reason: str
@@ -864,6 +966,3 @@ def test_sid_projection_remains_optional_for_ineligible_or_disabled_models(
         ctx.head.quant_method = SimpleNamespace()
     assert install_npu_sid_stage_projection(ctx.runner, vocab) is None
     assert ctx.processor._get_logits == original
-
-
-pytestmark = pytest.mark.cpu_test

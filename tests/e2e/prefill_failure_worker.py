@@ -11,7 +11,7 @@ from typing import Any
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
 
-from tests.e2e.test_modelrunner_v2_stage_parity_st import OneRecV2ParityWorkerExtension
+from tests.e2e.test_modelrunner_stage_parity_gpu import OneRecParityWorkerExtension
 from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
     GRPrefillCudaGraphManager,
 )
@@ -28,5 +28,5 @@ def _refuse_full(self: ModelCudaGraphManager, *args: Any, **kwargs: Any) -> Any:
 ModelCudaGraphManager.capture = _refuse_full
 
 
-class FailedFullWorkerExtension(OneRecV2ParityWorkerExtension):
+class FailedFullWorkerExtension(OneRecParityWorkerExtension):
     pass

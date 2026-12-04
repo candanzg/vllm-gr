@@ -20,7 +20,7 @@ from tests.e2e.npu_beam_diagnostics import NPUForwardTrace
 @pytest.fixture
 def prefill_case_helpers() -> dict[str, Any]:
     # Exercise the pure case policy without importing NPU runtime dependencies.
-    source = Path(__file__).with_name("test_onerec_v1_npu_e2e.py")
+    source = Path(__file__).with_name("test_onerec_public_api_npu.py")
     tree = ast.parse(source.read_text(encoding="utf-8"))
     names = {
         "_padded_prefill_requested",

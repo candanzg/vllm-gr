@@ -17,8 +17,8 @@ pytestmark = [pytest.mark.gpu_test, pytest.mark.l2]
 def model_path(tmp_path: Path) -> str:
     from vllm.platforms import current_platform
 
-    if not current_platform.is_cuda():
-        pytest.skip("requires CUDA for native engine configuration")
+    if current_platform.device_type not in ("cuda", "npu"):
+        pytest.skip("requires CUDA or an Ascend NPU for native engine configuration")
 
     # Configuration creation reads model metadata and needs no weights.
     model = tmp_path / "model"
@@ -36,12 +36,16 @@ def model_path(tmp_path: Path) -> str:
     return str(model)
 
 
+@pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("packaged_profile", [False, True])  # type: ignore[misc]
 def test_native_engine_args_example(
     model_path: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, packaged_profile: bool
 ) -> None:
+    from vllm.platforms import current_platform
+
     from vllm_gr.config.parser import COMMON_ENGINE_CONFIG
     from vllm_gr.entrypoints.beam_search.input_processor import _create_request_params
+    from vllm_gr.platforms import get_current_gr_platform
     from vllm_gr.sampling_params import BeamSearchParams
 
     guide = Path(__file__).resolve().parents[2] / "docs/configuration/README.md"
@@ -65,7 +69,14 @@ def test_native_engine_args_example(
     assert config.scheduler_config.async_scheduling is True
     expected_widths = (128, 128, 128) if packaged_profile else (8, 4, 2)
     assert GRConfig.from_vllm_config(config).deployment.beam_width == expected_widths
-    assert config.parallel_config.worker_cls == "vllm_gr.v1.worker.cuda.worker.CudaGRWorker"
+    # The Beam settings select the active platform's GR Worker class.
+    platform = get_current_gr_platform()
+    expected_worker = {
+        "cuda": "vllm_gr.v1.worker.cuda.worker.CudaGRWorker",
+        "npu": "vllm_gr.v1.worker.npu.worker.AscendGRWorker",
+    }[current_platform.device_type]
+    assert platform.get_gr_worker_cls() == expected_worker
+    assert config.parallel_config.worker_cls == expected_worker
     candidate_width = max(expected_widths)
     assert config.model_config.max_logprobs == candidate_width
     request = BeamSearchParams(beam_width=candidate_width, max_tokens=3, ignore_eos=True)
@@ -73,6 +84,7 @@ def test_native_engine_args_example(
     assert sampling.logprobs == candidate_width
 
 
+@pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("options", [{}, {"tile": 4}])  # type: ignore[misc]
 def test_backend_options_require_explicit_gr_config(
     model_path: str, options: dict[str, int]
@@ -88,9 +100,15 @@ def test_grllm_passes_native_plugin_config_to_engine(
     model_path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from vllm.engine.arg_utils import EngineArgs
+    from vllm.platforms import current_platform
     from vllm.v1.engine.llm_engine import LLMEngine
 
     from vllm_gr.entrypoints.llm import GRLLM
+
+    # vLLM-Ascend reads additional_config as a mapping, so the native contract
+    # that an arbitrary plugin config object passes through only holds on CUDA.
+    if current_platform.device_type != "cuda":
+        pytest.skip("vLLM-Ascend requires additional_config to be a mapping")
 
     class PluginConfig:
         def compute_hash(self) -> str:

@@ -154,7 +154,7 @@ def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
         )
         == "l4"
     )
-    key = "tests/ops/test_sliced_logits.py::test_native_logits_forward"
+    key = "tests/ops/test_sliced_logits_gpu.py::test_native_logits_forward"
     common = {
         "device": "cuda",
         "dtype": "float16",

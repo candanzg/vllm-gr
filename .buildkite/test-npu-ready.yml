@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
-  - label: "NPU Contract Test"
+  - label: "NPU Contract and Engine Test"
     key: l2-npu-contract
     depends_on: upload-npu-ready-pipeline
     timeout_in_minutes: 25
@@ -11,6 +11,7 @@ steps:
       pytest
       --run-slow --strict-test-levels --durations=10 -sv -m 'l2 and npu_test'
       tests/contract
+      tests/engine
 
   - label: "NPU Constraints Test"
     key: l2-npu-constraints

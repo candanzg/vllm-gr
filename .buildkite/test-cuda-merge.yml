@@ -33,7 +33,7 @@ steps:
         command: >-
           pytest
           --run-slow --durations=10 -sv -m 'l3 and gpu_test'
-          tests/e2e/test_engine_entrypoint_startup.py
+          tests/e2e/test_engine_entrypoint_startup_gpu.py
 
       - label: "OneRec V1 Scheduler Test"
         key: l3-gpu-onerec-v1-scheduler
@@ -45,7 +45,7 @@ steps:
           pytest
           --run-slow --durations=10 -sv -m 'l3 and gpu_test'
           --basetemp=results/onerec-v1-scheduler
-          tests/e2e/test_onerec_v1_scheduler_st.py
+          tests/e2e/test_onerec_scheduler_gpu.py
         artifact_paths: "results/onerec-v1-scheduler/**/*.json"
 
   - label: "Entrypoints Test"

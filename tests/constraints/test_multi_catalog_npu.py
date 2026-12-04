@@ -2,29 +2,40 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="misc"
 
-"""NPU-specific routing, table ownership and legal-set scoring regressions."""
+"""NPU multi-Trie routing, table ownership, legal-set scoring and real-op selection.
+
+Host-side cases are ``cpu_test``; cases that need the real Ascend operator carry
+``npu_test`` and skip individually when it is unavailable.
+"""
 
 from __future__ import annotations
 
 import gc
 import weakref
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 import pytest
 import torch
 
-from tests.constraints.test_npu_stage_vocab import _candidate_set_op
+from tests.constraints.test_stage_vocab_npu import _candidate_set_op
+from vllm_gr.config import ConstraintBackendKind, ConstraintTableSpec
+from vllm_gr.config.models import MULTI_TRIE_CONSTRAINT_TABLE_FORMAT
 from vllm_gr.constraints import loader
+from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
-from vllm_gr.constraints.backend import ConstraintMetadata, ConstraintOutput
+from vllm_gr.constraints.backend import (
+    INVALID_LOGIT,
+    ConstraintMetadata,
+    ConstraintOutput,
+)
 from vllm_gr.constraints.json_compiler import compile_relations_json
+from vllm_gr.constraints.loader import load_constraint_backend
 from vllm_gr.constraints.npu_backend import NPUConstraintBackend
 from vllm_gr.constraints.npu_tables import npu_trie_arrays
 from vllm_gr.constraints.table import ConstraintTable
-
-pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 TRIPLES = (
     ((11, 7, 0), (11, 7, 451), (11, 137, 53), (237, 399, 211)),
@@ -69,6 +80,8 @@ def upload_npu_tries(
     return backend
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_each_root_rebases_every_csr_level_without_mutating_artifact() -> None:
     table = make_npu_tries()
     original = {name: getattr(table, name).tobytes() for name in table.tensor_names}
@@ -91,6 +104,8 @@ def test_each_root_rebases_every_csr_level_without_mutating_artifact() -> None:
     assert all(not getattr(table, name).flags.writeable for name in table.tensor_names)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("step", [0, 1, 2])
 @pytest.mark.parametrize("broadcast_temperature", [False, True])
@@ -168,6 +183,8 @@ def test_mixed_roots_preserve_row_order_prefix_isolation_and_single_root_scores(
         backend.close()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_host_row_routing_never_reads_device_root_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     backend = upload_npu_tries(make_npu_tries(), monkeypatch, compact=False)
     # Device metadata is intentionally opaque. The hot path must use the
@@ -187,6 +204,8 @@ def test_host_row_routing_never_reads_device_root_metadata(monkeypatch: pytest.M
         backend.close()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 @pytest.mark.parametrize("roots", [(0,), (0, 3), (-1, 0), (True, 0)])
 def test_host_root_validation_rejects_before_native_call(
     roots: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
@@ -206,6 +225,8 @@ def test_host_root_validation_rejects_before_native_call(
         backend.close()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_union_stage_vocabulary_contains_every_root_and_keeps_separate_edges(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -241,6 +262,8 @@ def test_union_stage_vocabulary_contains_every_root_and_keeps_separate_edges(
     assert backend.stage_vocab is None and backend._trie_tables is None  # noqa: SLF001
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_readiness_covers_every_root_and_both_projection_domains(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -286,6 +309,8 @@ def test_readiness_covers_every_root_and_both_projection_domains(
         backend.close()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 @pytest.mark.parametrize("root", [None, -1, 3])
 def test_checked_selection_validates_root_ranges_before_native_call(
     root: int | None, monkeypatch: pytest.MonkeyPatch
@@ -312,6 +337,8 @@ def test_checked_selection_validates_root_ranges_before_native_call(
         backend.select_for_rows(torch.zeros(1, 512), metadata, (0,))
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_reserved_last_prefix_guard_covers_nonzero_roots() -> None:
     table = ConstraintTableArtifactCompiler(
         _Tokenizer(), 512, tokenizer_digest="sha256:" + "b" * 64
@@ -325,6 +352,8 @@ def test_reserved_last_prefix_guard_covers_nonzero_roots() -> None:
         loader._reject_unsupported_last_vocab_prefix(table)  # noqa: SLF001
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 @pytest.mark.parametrize("failure_index", [7, 18, 19, 25, 36, 37, 40, 41])
 def test_multi_root_partial_upload_releases_owned_tensors_with_original_error(
     failure_index: int, monkeypatch: pytest.MonkeyPatch
@@ -357,3 +386,83 @@ def test_multi_root_partial_upload_releases_owned_tensors_with_original_error(
     assert raised.value is error
     gc.collect()
     assert all(reference() is None for reference in references)
+
+
+@pytest.mark.npu_test
+@pytest.mark.l2
+@pytest.mark.usefixtures("require_npu_constrained_topk")
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("step", [0, 1, 2])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_native_mixed_tries_match_independent_legal_set_reference(
+    tmp_path: Path,
+    compact: bool,
+    step: int,
+    dtype: torch.dtype,
+) -> None:
+    """Real fused-op selection over mixed tries matches an independent legal set."""
+    path = tmp_path / "multi.safetensors"
+    digest = save_constraint_table_artifact(make_npu_tries(), path)
+    backend = load_constraint_backend(
+        ConstraintTableSpec(
+            enabled=True,
+            backend=ConstraintBackendKind.NPU,
+            format=MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
+            path=str(path),
+            artifact_digest=digest,
+            tokenizer_digest="sha256:" + "b" * 64,
+            max_top_k=3,
+        ),
+        device=torch.device("npu"),
+        vocab_size=512,
+        dtype=dtype,
+        max_rows=4,
+        enable_npu_stage_vocab=compact,
+    )
+    assert isinstance(backend, NPUConstraintBackend)
+    roots = (0, 1, 2, 1)
+    prefixes = [(11, 7, 0), (11, 7, 0), (237, 399, 0), (53, 137, 0)]
+    temperatures = torch.tensor([0.0, 2.0, 0.5, 1.0])
+    host_logits = torch.randn(4, 512, generator=torch.Generator().manual_seed(725)).to(dtype)
+    logits = host_logits.to("npu")
+    try:
+        if compact:
+            vocab = backend.stage_vocab
+            assert vocab is not None
+            selected = logits[:, vocab.stage_token_ids[step]]
+            logits = torch.nn.functional.pad(
+                selected, (0, vocab.vocab_size - selected.shape[1]), value=-float("inf")
+            ).contiguous()
+        metadata = ConstraintMetadata(
+            torch.tensor(prefixes, dtype=torch.int32, device="npu"),
+            temperatures.to("npu"),
+            step,
+            3,
+            torch.tensor(roots, dtype=torch.int32, device="npu"),
+        )
+        output = backend.select_for_rows(logits, metadata, roots)
+        checked = backend.select(logits, metadata)
+        torch.npu.synchronize()
+        for name in ("token_ids", "logprobs", "valid_mask"):
+            torch.testing.assert_close(
+                getattr(output, name), getattr(checked, name), rtol=0, atol=0
+            )
+        ids, scores, masks = output.token_ids.cpu(), output.logprobs.cpu(), output.valid_mask.cpu()
+        for row, root in enumerate(roots):
+            legal = sorted(
+                {triple[step] for triple in TRIPLES[root] if triple[:step] == prefixes[row][:step]}
+            )
+            reference = host_logits[row, legal].float() / (float(temperatures[row]) or 1.0)
+            count = min(3, len(legal))
+            order = torch.argsort(reference, descending=True, stable=True)[:count]
+            assert masks[row].tolist() == [index < count for index in range(3)]
+            assert ids[row, :count].tolist() == [legal[index] for index in order.tolist()]
+            torch.testing.assert_close(
+                scores[row, :count],
+                reference[order] - torch.logsumexp(reference, dim=0),
+                rtol=1e-4,
+                atol=1e-3,
+            )
+            assert scores[row, count:].eq(INVALID_LOGIT).all()
+    finally:
+        backend.close()

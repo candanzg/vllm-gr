@@ -163,7 +163,7 @@ def run(args: argparse.Namespace) -> None:
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
-    from tests.e2e.test_onerec_v1_scheduler_st import _engine_kwargs, _inputs, _params
+    from tests.e2e.test_onerec_scheduler_gpu import _engine_kwargs, _inputs, _params
     from vllm_gr import GRLLM
 
     output = args.output.resolve()

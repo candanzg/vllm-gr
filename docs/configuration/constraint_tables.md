@@ -152,7 +152,7 @@ For HTTP, use the [saved-response verifier](../../examples/online_serving/catalo
 | Prefill admission error | Fit the full prompt into the [unchunked Prefill budget](README.md#batch-sizes-and-token-budgets). |
 | A prompt list runs as independent Beam sessions | Check the [HTTP batching conditions](../serving/completions.md#batching-several-prompts-in-one-http-request). |
 
-The [CUDA OneRec system test](../../tests/e2e/test_onerec_v1_scheduler_st.py)
+The [CUDA OneRec system test](../../tests/e2e/test_onerec_scheduler_gpu.py)
 checks HTTP routing, graph reuse and cleanup across the CUDA model runners.
 
 ## Device behavior and updates

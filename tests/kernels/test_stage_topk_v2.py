@@ -119,7 +119,7 @@ def test_stage_specialization_preserves_multi_trie_roots():
 
 
 def _stage_tries(prefix1_degree=5, trie_count=2):
-    from tests.constraints.test_multi_trie import DIGEST, ToyTokenizer
+    from tests.constraints.test_multi_catalog import DIGEST, ToyTokenizer
     from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
     from vllm_gr.constraints.json_compiler import compile_relations_json
 

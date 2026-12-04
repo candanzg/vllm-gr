@@ -29,22 +29,22 @@ from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runti
 
 _SESSIONS = ((1024, 3), (900, 3), (900, 3), (1024, 3))
 _EXTENSIONS = {
-    "graph": "tests.e2e.test_modelrunner_v2_stage_parity_st.OneRecV2ParityWorkerExtension",
-    "eager": "tests.e2e.test_modelrunner_v2_stage_parity_st.OneRecV2ParityWorkerExtension",
-    "decode_fallback": "tests.e2e.v2_decode_failure_worker.FailedDecodeWorkerExtension",
-    "prefill_fallback": "tests.e2e.v2_prefill_failure_worker.FailedFullWorkerExtension",
+    "graph": "tests.e2e.test_modelrunner_stage_parity_gpu.OneRecParityWorkerExtension",
+    "eager": "tests.e2e.test_modelrunner_stage_parity_gpu.OneRecParityWorkerExtension",
+    "decode_fallback": "tests.e2e.decode_failure_worker.FailedDecodeWorkerExtension",
+    "prefill_fallback": "tests.e2e.prefill_failure_worker.FailedFullWorkerExtension",
 }
 
 
-class OneRecV2ParityWorkerExtension:
+class OneRecParityWorkerExtension:
     """Observe actual graph calls after startup without changing their results."""
 
     model_runner: Any
-    _v2_parity_probe: ExitStack | None = None
-    _v2_parity_counts: dict[str, int]
-    _v2_prefill_tokens: int
+    _parity_probe: ExitStack | None = None
+    _parity_counts: dict[str, int]
+    _prefill_tokens: int
 
-    def onerec_v2_start_decode_probe(self) -> None:
+    def onerec_start_decode_probe(self) -> None:
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
         from vllm.config import CUDAGraphMode
         from vllm.forward_context import get_forward_context
@@ -56,11 +56,11 @@ class OneRecV2ParityWorkerExtension:
             GRPrefillCudaGraphManager,
         )
 
-        assert self._v2_parity_probe is None
+        assert self._parity_probe is None
         runner = self.model_runner
         manager = runner.cudagraph_manager
         assert isinstance(manager, GRPrefillCudaGraphManager)
-        counts = self._v2_parity_counts = {"replay": 0, "eager": 0, "full": 0, "piecewise": 0}
+        counts = self._parity_counts = {"replay": 0, "eager": 0, "full": 0, "piecewise": 0}
         original_replay = BeamDecodeGraph.replay
         original_eager = GPUBeamStageRunner._forward
         original_full = manager.run_fullgraph
@@ -105,7 +105,7 @@ class OneRecV2ParityWorkerExtension:
         @wraps(original_prefill)
         def prefill(hooks: Any, original: Any, scheduled: Any, *args: Any, **kwargs: Any) -> Any:
             if hooks.worker is runner:
-                self._v2_prefill_tokens = scheduled.total_num_scheduled_tokens
+                self._prefill_tokens = scheduled.total_num_scheduled_tokens
             return original_prefill(hooks, original, scheduled, *args, **kwargs)
 
         with ExitStack() as probes:
@@ -114,15 +114,15 @@ class OneRecV2ParityWorkerExtension:
             probes.enter_context(patch.object(manager, "run_fullgraph", full))
             probes.enter_context(patch.object(CUDAGraphWrapper, "__call__", piecewise))
             probes.enter_context(patch.object(CudaStageHooksV2, "prefill_logits", prefill))
-            self._v2_parity_probe = probes.pop_all()
+            self._parity_probe = probes.pop_all()
 
-    def onerec_v2_stop_decode_probe(self) -> None:
-        if self._v2_parity_probe is not None:
-            self._v2_parity_probe.close()
-            self._v2_parity_probe = None
+    def onerec_stop_decode_probe(self) -> None:
+        if self._parity_probe is not None:
+            self._parity_probe.close()
+            self._parity_probe = None
 
-    def onerec_v2_parity_snapshot(self) -> dict[str, Any]:
-        from tests.e2e.test_onerec_v1_scheduler_st import _worker_snapshot
+    def onerec_parity_snapshot(self) -> dict[str, Any]:
+        from tests.e2e.test_onerec_scheduler_gpu import _worker_snapshot
         from vllm_gr.v1.worker.gr_context import (
             get_beam_graph_runtime_stats,
         )
@@ -135,8 +135,8 @@ class OneRecV2ParityWorkerExtension:
                 decode_graph_ready=graph is not None and graph.ready,
                 decode_capture_failed=bool(get_v2_runtime(runner).capture_failed),
                 decode_capture_error=get_v2_runtime(runner).capture_error,
-                counts=dict(self._v2_parity_counts),
-                prefill_tokens=self._v2_prefill_tokens,
+                counts=dict(self._parity_counts),
+                prefill_tokens=self._prefill_tokens,
                 prefill_stats=get_beam_graph_runtime_stats(self),
                 native_requests=runner.req_states.num_reqs,
             )
@@ -145,15 +145,15 @@ class OneRecV2ParityWorkerExtension:
 
 @contextmanager
 def _decode_path_probe(llm: Any) -> Iterator[None]:
-    llm.collective_rpc("onerec_v2_start_decode_probe", timeout=30)
+    llm.collective_rpc("onerec_start_decode_probe", timeout=30)
     try:
         yield
     finally:
-        llm.collective_rpc("onerec_v2_stop_decode_probe", timeout=30)
+        llm.collective_rpc("onerec_stop_decode_probe", timeout=30)
 
 
 def _run_arm(work_dir: Path, arm: str) -> None:
-    from tests.e2e.test_onerec_v1_scheduler_st import (
+    from tests.e2e.test_onerec_scheduler_gpu import (
         _completed_sequences,
         _engine_kwargs,
         _inputs,
@@ -185,7 +185,7 @@ def _run_arm(work_dir: Path, arm: str) -> None:
             public = llm.beam_search(
                 [{"prompt_token_ids": ids}], _params(steps), output_mode="full"
             )[0]
-            snapshot = llm.collective_rpc("onerec_v2_parity_snapshot", timeout=30)[0]
+            snapshot = llm.collective_rpc("onerec_parity_snapshot", timeout=30)[0]
             assert snapshot["retired"], "public output arrived before Worker retirement"
             assert snapshot["session_id"] not in session_ids
             session_ids.add(snapshot["session_id"])
@@ -247,7 +247,7 @@ def _run_arm(work_dir: Path, arm: str) -> None:
                             [{"prompt_token_ids": ids}], _params(invalid_steps), output_mode="full"
                         )
                     assert not llm.llm_engine.has_unfinished_requests()
-                unchanged = llm.collective_rpc("onerec_v2_parity_snapshot", timeout=30)[0]
+                unchanged = llm.collective_rpc("onerec_parity_snapshot", timeout=30)[0]
                 assert unchanged["counts"] == counts, "rejected SID dispatched model work"
                 assert unchanged["session_id"] == snapshot["session_id"] and unchanged["retired"]
                 assert unchanged["native_requests"] == 0 and not unchanged["active_sessions"]
@@ -265,7 +265,7 @@ def _run_arm(work_dir: Path, arm: str) -> None:
 
 @pytest.mark.slow
 @pytest.mark.timeout(3900)
-def test_modelrunner_v2_stage_parity(tmp_path: Path) -> None:
+def test_modelrunner_stage_parity(tmp_path: Path) -> None:
     import torch
 
     if not torch.cuda.is_available():
@@ -288,7 +288,7 @@ def test_modelrunner_v2_stage_parity(tmp_path: Path) -> None:
         command = [
             sys.executable,
             "-m",
-            "tests.e2e.test_modelrunner_v2_stage_parity_st",
+            "tests.e2e.test_modelrunner_stage_parity_gpu",
             str(work_dir),
             arm,
         ]

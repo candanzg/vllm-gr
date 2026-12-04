@@ -162,9 +162,9 @@ Run the focused regressions in the complete Ascend environment:
 python -m pytest tests/v1/engine/test_npu_unconstrained_beam.py \
   tests/v1/engine/test_npu_unconstrained_runner_config.py \
   tests/ops/npu/test_npu_sid_stage_vocab.py \
-  tests/engine/test_npu_sid_stage_config.py \
+  tests/engine/test_sid_stage_config_npu.py \
   tests/v1/worker/test_npu_sid_stage_loading.py \
-  tests/ops/test_npu_stage_logits.py \
+  tests/ops/test_stage_logits_npu.py \
   tests/entrypoints/beam_search/test_beam_search_input_processor.py \
   tests/v1/worker/test_npu_model_runner_patch.py \
   tests/kernels/test_unconstrained_topk_npu.py \

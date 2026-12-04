@@ -131,19 +131,12 @@ def test_v2_artifact_roundtrip_and_cpu_query(tmp_path: Path, count: int, step: i
     backend.close()
 
 
-@pytest.mark.parametrize("count", [1, 2])  # type: ignore[misc]
-@pytest.mark.parametrize(  # type: ignore[misc]
-    "mode",
-    [
-        "cpu",
-        pytest.param("cuda", marks=pytest.mark.gpu_test),
-        pytest.param("cuda_out", marks=pytest.mark.gpu_test),
-        pytest.param("cuda_raw", marks=pytest.mark.gpu_test),
-    ],
-)
-def test_checked_backends_share_root_defaults_and_range_errors(count: int, mode: str) -> None:
-    if mode != "cpu" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
+def assert_root_defaults_and_range_errors(count: int, mode: str) -> None:
+    """Every checked backend entry point shares the root defaults and range errors.
+
+    ``mode`` selects the entry point: ``cpu``, ``cuda`` (checked ``select``),
+    ``cuda_out`` (fixed-address outputs) or ``cuda_raw`` (the bare operator).
+    """
     table = make_tries(count)
     device = torch.device("cpu" if mode == "cpu" else "cuda")
     backend: Any
@@ -210,43 +203,9 @@ def test_checked_backends_share_root_defaults_and_range_errors(count: int, mode:
         backend.close()
 
 
-@pytest.mark.gpu_test  # type: ignore[misc]
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")  # type: ignore[misc]
-def test_worker_unchecked_selection_skips_public_validation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_gr.constraints import cuda_backend
-
-    def reject_checked_call(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("Worker sampling must not call checked validation")
-
-    monkeypatch.setattr(cuda_backend, "validate_select_inputs", reject_checked_call)
-    backend, _ = _upload_cuda_backend(
-        make_tries(), device=torch.device("cuda"), max_top_k=2, max_rows=1
-    )
-    backend.mark_ready()
-    tokens = torch.empty((1, 2), dtype=torch.int32, device="cuda")
-    scores = torch.empty((1, 2), dtype=torch.float32, device="cuda")
-    valid = torch.empty((1, 2), dtype=torch.bool, device="cuda")
-    counts = torch.empty(1, dtype=torch.int32, device="cuda")
-    try:
-        backend.select_out_unchecked(
-            torch.arange(6, dtype=torch.float16, device="cuda").reshape(1, 6),
-            ConstraintMetadata(
-                torch.tensor([[1, 2, 0]], dtype=torch.int32, device="cuda"),
-                torch.ones(1, device="cuda"),
-                2,
-                2,
-                torch.zeros(1, dtype=torch.int32, device="cuda"),
-            ),
-            out_token_ids=tokens,
-            out_logprobs=scores,
-            out_valid_mask=valid,
-            out_valid_counts=counts,
-        )
-        assert tokens[valid].tolist() == [1, 0]
-    finally:
-        backend.close()
+@pytest.mark.parametrize("count", [1, 2])  # type: ignore[misc]
+def test_checked_backends_share_root_defaults_and_range_errors(count: int) -> None:
+    assert_root_defaults_and_range_errors(count, "cpu")
 
 
 def test_rejects_cross_root_key_and_boundary_corruption() -> None:
@@ -259,61 +218,6 @@ def test_rejects_cross_root_key_and_boundary_corruption() -> None:
         validate_constraint_table(
             replace(table, first_token_offsets=np.array([0, 2, 5], dtype=np.int32))
         )
-
-
-@pytest.mark.gpu_test  # type: ignore[misc]
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")  # type: ignore[misc]
-@pytest.mark.parametrize("count", [1, 2])  # type: ignore[misc]
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
-def test_cuda_loader_readiness_and_all_stages_match_scalar_reference(
-    tmp_path: Path, count: int, dtype: torch.dtype
-) -> None:
-    table = make_tries(count)
-    path = tmp_path / "roots.safetensors"
-    digest = save_constraint_table_artifact(table, path)
-    backend = load_constraint_backend(
-        ConstraintTableSpec(
-            max_top_k=4,
-            enabled=True,
-            path=str(path),
-            format=MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
-            artifact_digest=digest,
-            tokenizer_digest=DIGEST,
-        ),
-        device=torch.device("cuda"),
-        vocab_size=6,
-        dtype=dtype,
-        max_rows=count,
-    )
-    logits = torch.tensor([[0.1, 0.7, -0.3, 0.2, 0.5, -0.9]] * count, device="cuda", dtype=dtype)
-    for step, prefix in enumerate(((), (1,), (1, 2))):
-        output = backend.select(
-            logits,
-            ConstraintMetadata(
-                torch.tensor(
-                    [list(prefix) + [0] * (3 - step)] * count, device="cuda", dtype=torch.int32
-                ),
-                torch.ones(count, device="cuda"),
-                step,
-                4,
-                torch.arange(count, device="cuda", dtype=torch.int32),
-            ),
-        )
-        expected_scores = logits.float().log_softmax(-1)
-        for root in range(count):
-            candidates = {sid[step] for sid in SIDS[root] if sid[:step] == prefix}
-            expected = sorted(candidates, key=lambda token: -float(logits[root, token]))[:4]
-            valid = output.valid_mask[root]
-            assert output.token_ids[root, valid].tolist() == expected
-            assert torch.allclose(
-                output.logprobs[root, valid], expected_scores[root, expected], atol=1e-6
-            )
-    assert (
-        backend._first_token_offsets is None
-        if count == 1
-        else backend._first_token_offsets is not None
-    )
-    backend.close()
 
 
 pytestmark = pytest.mark.cpu_test

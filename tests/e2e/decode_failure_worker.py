@@ -5,7 +5,7 @@
 
 from typing import Any
 
-from tests.e2e.test_modelrunner_v2_stage_parity_st import OneRecV2ParityWorkerExtension
+from tests.e2e.test_modelrunner_stage_parity_gpu import OneRecParityWorkerExtension
 from vllm_gr.v1.worker.cuda.v2.gpu_beam_stage_runner_v2 import CudaStageHooksV2
 
 _forward_hidden = CudaStageHooksV2.forward_hidden
@@ -25,9 +25,9 @@ def _refuse_capture(
 CudaStageHooksV2.forward_hidden = _refuse_capture
 
 
-class FailedDecodeWorkerExtension(OneRecV2ParityWorkerExtension):
-    def onerec_v2_parity_snapshot(self) -> dict[str, Any]:
-        snapshot: dict[str, Any] = super().onerec_v2_parity_snapshot()
+class FailedDecodeWorkerExtension(OneRecParityWorkerExtension):
+    def onerec_parity_snapshot(self) -> dict[str, Any]:
+        snapshot: dict[str, Any] = super().onerec_parity_snapshot()
         if snapshot.get("retired"):
             # One refusal in temporary profiling and one in real startup.
             # Serving requests must never retry capture after either fallback.

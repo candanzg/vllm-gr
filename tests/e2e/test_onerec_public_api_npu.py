@@ -14,31 +14,32 @@ Only small forward metadata is observed; no operator hooks or tensor dumps.
 from __future__ import annotations
 
 import json
-import math
 import os
 import signal
 import subprocess
 import sys
 from collections.abc import Mapping
-from itertools import product
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
-import torch
 
 from tests.e2e.npu_beam_diagnostics import NPUForwardTrace
+from tests.helpers.npu import require_npu
+from tests.helpers.onerec_npu import BEAM_WIDTH as _BEAM_WIDTH
+from tests.helpers.onerec_npu import BEGIN_TOKEN as _BEGIN_TOKEN
+from tests.helpers.onerec_npu import END_TOKEN as _END_TOKEN
+from tests.helpers.onerec_npu import assert_batch_equal as _assert_batch_equal
+from tests.helpers.onerec_npu import assert_public_outputs as _assert_public_outputs
+from tests.helpers.onerec_npu import (
+    build_constraint_artifact as _build_constraint_artifact,
+)
+from tests.helpers.onerec_npu import prompt_tokens as _prompt_tokens
+from tests.helpers.paths import REPO_ROOT
 
-try:
-    import torch_npu  # noqa: F401
-except (ImportError, RuntimeError) as exc:
-    pytest.skip(f"torch-npu is not installed: {exc}", allow_module_level=True)
+require_npu(allow_module_level=True)
 
-if not hasattr(torch, "npu") or not torch.npu.is_available():
-    pytest.skip("Ascend NPU is unavailable", allow_module_level=True)
-
-from tests.helpers.paths import REPO_ROOT, TESTS_DIR
-from vllm_gr.ops.npu import beam_ops
+from vllm_gr.ops.npu import beam_ops  # noqa: E402
 
 if not beam_ops.is_available():
     pytest.skip(
@@ -47,20 +48,6 @@ if not beam_ops.is_available():
     )
 
 pytestmark = pytest.mark.npu_test
-
-_BEAM_WIDTH = 8
-_BEGIN_TOKEN = "<|sid_begin|>"
-_END_TOKEN = "<|sid_end|>"
-
-
-def _prompt_tokens(tokenizer: Any, length: int) -> list[int]:
-    source_path = TESTS_DIR / "resources/single_one_rec_prompt.txt"
-    source = tokenizer.encode(source_path.read_text(), add_special_tokens=False)
-    newline = tokenizer.encode("\n", add_special_tokens=False)
-    assert len(newline) == 1
-    if len(source) >= length:
-        return [int(token) for token in source[-length:]]
-    return [int(newline[0])] * (length - len(source)) + [int(token) for token in source]
 
 
 def _padded_prefill_requested(env: Mapping[str, str]) -> bool:
@@ -98,79 +85,6 @@ def _assert_exact_prefill(prefill: dict[str, Any], label: str) -> None:
         # The outer runner's runtime mode alone does not prove GR Prefill replay.
         assert replay == {"256": 1}, f"{label}: expected exact Prefill replay, got {replay}"
     print(f"NPU exact Prefill: {label}; actual=256; bucket=256; replay={replay}", flush=True)
-
-
-def _build_constraint_artifact(
-    model: str,
-    artifact: Path,
-    *,
-    beam_width: int = _BEAM_WIDTH,
-) -> tuple[Any, str, str, set[tuple[int, int, int]]]:
-    from transformers import AutoConfig, AutoTokenizer
-
-    from vllm_gr.constraints.artifact import save_constraint_table_artifact
-    from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
-    from vllm_gr.constraints.json_compiler import compile_relations_json
-    from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
-
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
-    vocab_size = AutoConfig.from_pretrained(model, trust_remote_code=True).vocab_size
-    triples = [
-        [f"<s_a_{a}>", f"<s_b_{b}>", f"<s_c_{c}>"]
-        for a, b, c in product(range(beam_width), range(4), range(4))
-    ]
-    tokenizer_digest = compute_tokenizer_digest(tokenizer)
-    table = ConstraintTableArtifactCompiler(
-        tokenizer,
-        vocab_size,
-        tokenizer_digest=tokenizer_digest,
-    ).compile(compile_relations_json(triples))
-    digest = save_constraint_table_artifact(table, artifact)
-    legal = {
-        tuple(int(token) for token in tokenizer.convert_tokens_to_ids(triple)) for triple in triples
-    }
-    return (
-        tokenizer,
-        cast(str, digest),
-        cast(str, tokenizer_digest),
-        cast(set[tuple[int, int, int]], legal),
-    )
-
-
-def _assert_public_outputs(
-    tokenizer: Any,
-    prompts: list[list[int]],
-    outputs: list[Any],
-    legal: set[tuple[int, int, int]],
-    steps: int,
-) -> None:
-    begin = int(tokenizer.convert_tokens_to_ids(_BEGIN_TOKEN))
-    end = int(tokenizer.convert_tokens_to_ids(_END_TOKEN))
-    legal_prefixes = {tokens[:steps] for tokens in legal}
-
-    assert len(outputs) == len(prompts)
-    for prompt, output in zip(prompts, outputs, strict=True):
-        assert len(output.sequences) == _BEAM_WIDTH
-        scores = []
-        generated = []
-        for sequence in output.sequences:
-            tokens = [int(token) for token in sequence.tokens]
-            assert tokens[: len(prompt)] == prompt
-            suffix = tokens[len(prompt) :]
-            assert suffix[0] == begin and suffix[-1] == end
-            assert len(suffix) == steps + 2
-            semantic = tuple(suffix[1:-1])
-            assert semantic in legal_prefixes, (
-                f"illegal N={steps} prefix ids={semantic}, "
-                f"tokens={tokenizer.convert_ids_to_tokens(list(semantic))}"
-            )
-            assert sequence.finish_reason == "length"
-            assert sequence.stop_reason is None
-            assert math.isfinite(sequence.cum_logprob)
-            scores.append(float(sequence.cum_logprob))
-            generated.append(semantic)
-        assert all(left >= right for left, right in zip(scores, scores[1:]))
-        assert len(set(generated)) == _BEAM_WIDTH
 
 
 def _run_case(
@@ -351,16 +265,6 @@ def _diagnose_batch(
         )
 
 
-def _assert_batch_equal(reference: list[Any], candidate: list[Any], label: str) -> None:
-    for row, (left, right) in enumerate(zip(reference, candidate, strict=True)):
-        assert [list(seq.tokens) for seq in right.sequences] == [
-            list(seq.tokens) for seq in left.sequences
-        ], f"{label}: ordered tokens differ, request={row}"
-        assert [float(seq.cum_logprob) for seq in right.sequences] == pytest.approx(
-            [float(seq.cum_logprob) for seq in left.sequences], abs=1e-4, rel=1e-5
-        ), f"{label}: scores differ, request={row}"
-
-
 def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
     from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchRequestError
     from vllm_gr.entrypoints.gr import GRLLM
@@ -369,7 +273,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
     model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     tokenizer, digest, tokenizer_digest, legal = _build_constraint_artifact(
         model,
-        work_dir / "onerec_v1_npu_constraints.safetensors",
+        work_dir / "onerec_npu_constraints.safetensors",
     )
     config: dict[str, Any] = {
         "beam_graph_enabled": False,
@@ -380,7 +284,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
         "constraint_table": {
             "backend": "npu",
             "max_top_k": _BEAM_WIDTH,
-            "path": str(work_dir / "onerec_v1_npu_constraints.safetensors"),
+            "path": str(work_dir / "onerec_npu_constraints.safetensors"),
             "format": "constraint_table_v1",
             "digests": {"artifact": digest, "tokenizer": tokenizer_digest},
         },
@@ -406,7 +310,7 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
     }
     if graph:
         engine_kwargs["worker_extension_cls"] = (
-            "tests.e2e.test_onerec_v1_npu_e2e.OneRecNPUGraphTestWorkerExtension"
+            "tests.e2e.test_onerec_public_api_npu.OneRecNPUGraphTestWorkerExtension"
         )
     comparison_prompts = _comparison_prompts(tokenizer, exact_prefill=exact_prefill)
     if graph:
@@ -646,7 +550,7 @@ def _run_subprocess(tmp_path: Path, *, graph: bool = False) -> None:
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
-    command = [sys.executable, "-m", "tests.e2e.test_onerec_v1_npu_e2e", str(tmp_path)]
+    command = [sys.executable, "-m", "tests.e2e.test_onerec_public_api_npu", str(tmp_path)]
     if graph:
         command.append("--graph")
     with subprocess.Popen(
@@ -672,7 +576,7 @@ def _run_subprocess(tmp_path: Path, *, graph: bool = False) -> None:
 @pytest.mark.model_test
 @pytest.mark.slow
 @pytest.mark.timeout(660)
-def test_onerec_v1_npu_public_api_end_to_end(tmp_path: Path) -> None:
+def test_onerec_npu_public_api_end_to_end(tmp_path: Path) -> None:
     _run_subprocess(tmp_path)
 
 
@@ -680,7 +584,7 @@ def test_onerec_v1_npu_public_api_end_to_end(tmp_path: Path) -> None:
 @pytest.mark.model_test
 @pytest.mark.slow
 @pytest.mark.timeout(660)
-def test_onerec_v1_npu_graph_shape_switch(tmp_path: Path) -> None:
+def test_onerec_npu_graph_shape_switch(tmp_path: Path) -> None:
     _run_subprocess(tmp_path, graph=True)
 
 

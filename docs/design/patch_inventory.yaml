@@ -72,7 +72,7 @@ patches:
   - vllm_gr.entrypoints.openai.beam_search_patch.validate_openai_beam_search_patch
   - vllm_gr.entrypoints.openai.beam_search_patch.validate_sampling_patch
   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
-  - tests/e2e/test_onerec_v1_scheduler_st.py::test_onerec_v1_completion_batch_online
+  - tests/e2e/test_onerec_scheduler_gpu.py::test_onerec_completion_batch_online
   - tests/entrypoints/openai/test_beam_search_dispatch.py
   process_roles:
   - api_server
@@ -113,7 +113,7 @@ patches:
   - tests/v1/engine/test_gr_admission_queue.py
   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
   - tests/v1/engine/test_beam_admission_rejection_reporting.py
-  - tests/e2e/test_engine_entrypoint_startup.py
+  - tests/e2e/test_engine_entrypoint_startup_gpu.py
   process_roles:
   - main
   - api_server
@@ -149,7 +149,7 @@ patches:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/v1/engine/test_gr_async_scheduler.py
-  - tests/constraints/test_npu_multi_trie_routing.py
+  - tests/constraints/test_multi_catalog_routing_npu.py
   - tests/v1/test_ascend_compat.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts
   - tests/sidecar/test_management.py
@@ -220,7 +220,7 @@ patches:
     stage projection; native NPUModelRunner and NPUWorker classes are unchanged
   validator_or_test:
   - tests/v1/worker/test_npu_stage_projection_lifecycle.py
-  - tests/ops/test_npu_stage_logits.py
+  - tests/ops/test_stage_logits_npu.py
   process_roles:
   - npu_worker
   target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance
@@ -236,7 +236,7 @@ patches:
   activation: projection uses the token window on the model's LogitsProcessor; cache reload hooks install after
     model load by ParallelLMHead type, independent of module names
   validator_or_test:
-  - tests/ops/test_sliced_logits.py
+  - tests/ops/test_sliced_logits_gpu.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
   - tests/sidecar/test_worker_update.py::test_sliced_cache_survives_native_layerwise_reload
   - tests/patch/test_patch_initialization.py::test_optional_patch_count_tracks_actual_installation
@@ -322,7 +322,7 @@ retired_patches:
   historical_target: OpenAIServingModels.__init__
   reason: Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker
   replacement_coverage:
-  - tests/constraints/test_cuda_backend.py::test_canonical_worker_enables_vocab_slice_before_first_forward
+  - tests/constraints/test_constraint_selection_gpu.py::test_canonical_worker_enables_vocab_slice_before_first_forward
   - tests/engine/test_gr_config_transport.py::test_file_snapshot_survives_driver_file_removal
 - id: GR-PATCH-014
   historical_target: LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl

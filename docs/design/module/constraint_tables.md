@@ -122,7 +122,7 @@ The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constra
 | [Table tests](../../../tests/constraints/test_table.py) | Tensor layout, offsets, pair keys and payload limits. |
 | [Artifact tests](../../../tests/constraints/test_artifact.py) | Safetensors round trips and multi-Trie metadata. |
 | [Backend parity tests](../../../tests/constraints/test_backend_parity.py) | CPU and torch fallback against the shared scoring contract. |
-| [NPU routing tests](../../../tests/constraints/test_npu_multi_trie_routing.py) | Per-row selector expansion and grouped dispatch. |
+| [NPU routing tests](../../../tests/constraints/test_multi_catalog_routing_npu.py) | Per-row selector expansion and grouped dispatch. |
 
 ## Source map
 

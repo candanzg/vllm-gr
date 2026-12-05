@@ -596,7 +596,7 @@
     "tests/examples/offline_inference/beam_search/test_offline_beam_search_thinking.py::test_thinking_submits_normalized_serialized_chat_without_cot_stopping": "l1",
     "tests/examples/offline_inference/beam_search/test_offline_beam_search_thinking.py::test_thinking_submits_reopened_template_span_without_cot_stopping": "l1",
     "tests/examples/offline_inference/beam_search/test_offline_beam_search_thinking.py::test_thinking_uses_unconstrained_generate_and_exports_utf8_results": "l1",
-    "tests/integration/test_ascend_attention_backend.py::test_native_backend_loads_after_normal_ascend_op_registration": "l2",
+    "tests/integration/test_attention_backend_npu.py::test_native_backend_loads_after_normal_ascend_op_registration": "l2",
     "tests/kernels/attention/test_beam_prefix_segmented_gpu.py::test_ragged_prefix_empty_tail_and_graph_replay": "l2",
     "tests/kernels/attention/test_beam_prefix_segmented_gpu.py::test_segmented_prefix_and_fused_suffix_graph": "l2",
     "tests/kernels/attention/test_beam_short_suffix_gpu.py::test_against_fp32_dense": "l2",

@@ -31,7 +31,7 @@ patches:
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
-  - tests/integration/test_ascend_attention_backend.py
+  - tests/integration/test_attention_backend_npu.py
   - tests/v1/attention/test_attention_backend_custom.py
   - tests/platforms/test_runtime_wiring.py
   - tests/platforms/test_platform_plugins.py

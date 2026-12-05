@@ -289,7 +289,7 @@ patches:
   - tests/v1/test_ascend_compat.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config
   - tests/v1/test_ascend_compat.py::test_ascend_config_filter_restores_mapping_on_native_failure
   - tests/v1/test_ascend_compat.py::test_ascend_entry_installs_filter_before_delegating
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   - tests/v1/test_ascend_compat.py::test_config_binding_recheck_preserves_unrelated_overrides
   process_roles:
   - main
@@ -309,7 +309,7 @@ patches:
     exact AscendBeamAttentionImpl layers only
   validator_or_test:
   - tests/v1/test_npu_kv_layout.py
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   process_roles:
   - npu_worker
   target: vllm_ascend.attention.utils.requires_contiguous_pa_kv_cache and its model_runner_v1 import binding

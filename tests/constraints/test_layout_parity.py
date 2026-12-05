@@ -17,7 +17,12 @@ import pytest
 from vllm_gr.config.models import MULTI_TRIE_CONSTRAINT_TABLE_FORMAT
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.json_compiler import compile_relations_json
-from vllm_gr.constraints.layout import Csr3Layout, LayoutMeta, csr3_table_set
+from vllm_gr.constraints.layout import (
+    ConstraintLayout,
+    Csr3Layout,
+    LayoutMeta,
+    csr3_table_set,
+)
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
     ConstraintTable,
@@ -200,6 +205,15 @@ def test_trie_layout_matches_csr_layout(catalog_count: int) -> None:
     table = _table(catalog_count)
     csr = Csr3Layout.from_table(table)
     trie = ReferenceTrieLayout.from_table(table)
+
+    assert isinstance(csr, ConstraintLayout)
+    assert isinstance(trie, ConstraintLayout)
+    csr.validate()
+    trie.validate()
+    csr_keys = [csr.root_key(root) for root in range(table.metadata.trie_count)]
+    trie_keys = [trie.root_key(root) for root in range(table.metadata.trie_count)]
+    assert len(set(csr_keys)) == len(csr_keys)
+    assert len(set(trie_keys)) == len(trie_keys)
 
     assert trie.meta.depth == csr.meta.depth == 3
     assert trie.meta.trie_count == csr.meta.trie_count

@@ -53,6 +53,18 @@ class ToyTokenizer:
         return [int(token) for token in tokens]
 
 
+class _NonReadyBackend(CPUConstraintBackend):  # type: ignore[misc]
+    """CPU Backend whose published state is not READY until it is closed."""
+
+    def __init__(self, table: Any, info: ConstraintBackendInfo, state: BackendState) -> None:
+        super().__init__(table, info)
+        self._forced_state = state
+
+    @property
+    def state(self) -> BackendState:
+        return BackendState.CLOSED if self._closed else self._forced_state
+
+
 class FixtureGRPlatform:
     """A vendor-shaped platform: one hook, no core changes."""
 
@@ -62,6 +74,7 @@ class FixtureGRPlatform:
     def __init__(self) -> None:
         self.created: list[CPUConstraintBackend] = []
         self.override: Callable[[ConstraintBackendInfo], ConstraintBackendInfo] | None = None
+        self.state_override: BackendState | None = None
 
     def create_constraint_backend(
         self, table: Any, *, device: torch.device, dtype: torch.dtype, max_rows: int, max_top_k: int
@@ -77,7 +90,9 @@ class FixtureGRPlatform:
         )
         if self.override is not None:
             info = self.override(info)
-        backend = CPUConstraintBackend(table, info)
+        backend: CPUConstraintBackend = CPUConstraintBackend(table, info)
+        if self.state_override is not None:
+            backend = _NonReadyBackend(table, info, self.state_override)
         self.created.append(backend)
         return backend
 
@@ -156,6 +171,22 @@ def test_platform_hook_rejects_incompatible_metadata(
     with pytest.raises(ValueError, match="incompatible constraint metadata"):
         _load(path, digest, ConstraintBackendKind.PLATFORM)
     assert platform.created and platform.created[0].state is BackendState.CLOSED
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("state", [BackendState.INITIALIZING, BackendState.CLOSED])  # type: ignore[misc]
+def test_platform_hook_rejects_non_ready_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: BackendState
+) -> None:
+    path, digest = _artifact(tmp_path)
+    platform = FixtureGRPlatform()
+    platform.state_override = state
+    monkeypatch.setattr(platforms_module, "get_current_gr_platform", lambda **_: platform)
+
+    with pytest.raises(ValueError, match="incompatible constraint metadata"):
+        _load(path, digest, ConstraintBackendKind.PLATFORM)
+    created = platform.created[0]
+    assert created._closed  # noqa: SLF001
 
 
 @pytest.mark.l1  # type: ignore[misc]

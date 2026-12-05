@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="misc"
-"""CPU regression coverage for the instance-local NPU projection hook."""
+"""CPU doubles and NPU device coverage for the instance-local projection hook."""
 
 from __future__ import annotations
 

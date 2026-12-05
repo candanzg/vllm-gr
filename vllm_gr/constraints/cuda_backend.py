@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import TypedDict, cast
 
 import torch
@@ -103,6 +104,17 @@ class CUDAConstraintBackend:
     @property
     def state(self) -> BackendState:
         return self._state
+
+    def disable_vocab_slice(self) -> None:
+        """Drop slicing and keep ``info.capabilities`` truthful for this instance."""
+
+        if self.vocab_slice is None:
+            return
+        self.vocab_slice = None
+        self._info = replace(
+            self._info,
+            capabilities=replace(self._info.capabilities, sliced_logits=False),
+        )
 
     def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
         return result_from_output(self.select(logits, metadata_from_request(request)))

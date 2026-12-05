@@ -449,7 +449,7 @@ def test_readiness_failure_closes_backend_and_preserves_exception(
         op=op,
     )
     monkeypatch.setattr(readiness, "synchronize", lambda device: None)
-    cases = readiness.readiness_cases(table, 2)  # noqa: SLF001
+    cases = readiness.readiness_cases(table, 2)
     with pytest.raises(RuntimeError) as raised:
         try:
             readiness.run_device_readiness(

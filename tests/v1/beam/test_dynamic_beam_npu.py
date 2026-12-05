@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # mypy: disable-error-code="misc,no-untyped-call"
-"""CPU regressions for NPU schedule validation, selection, and KV ownership."""
+"""CPU regressions and NPU device coverage for schedule validation, selection, and KV ownership."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from vllm_gr.v1.beam.dynamic_width import (
     get_stage_pools,
     initialize_packed_stage_pools,
     prune_stage_pools,
+    reorder_stage_kv,
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
@@ -463,6 +464,93 @@ def test_stage_selection_matches_independent_beam_reference_and_preserves_reques
             assert torch.equal(pool.unshared_key[2], key)
             assert torch.equal(pool.unshared_value[2], value)
         reference = expected
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("spare_rows", [0, 1])
+@pytest.mark.parametrize("source,target", [(4, 2), (2, 4), (3, 3)])
+def test_request_local_kv_fanout_on_npu(
+    packed: bool, batch: int, spare_rows: int, source: int, target: int
+) -> None:
+    """Stage KV fan-out must gather request-local parents on Ascend tensors.
+
+    Both bank layouts run: legacy per-width pools and the packed layout whose
+    leading active-batch slice, same-width staging copy and ``index_select``
+    out= variants only execute on a real device in production. Rows behind the
+    active batch are left untouched, including on the packed layout's leading
+    active-B slice branch.
+    """
+    try:
+        import torch_npu  # noqa: F401
+    except (ImportError, RuntimeError):
+        pytest.skip("torch-npu is not installed")
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Ascend NPU is unavailable")
+    device = torch.device("npu")
+    max_batch = batch + spare_rows
+    context = SimpleNamespace(
+        max_batch=max_batch,
+        max_beams=4,
+        max_decode_steps=3,
+        registry=SimpleNamespace(num_active_sessions=0),
+        pools=[BeamAttentionPool(max_batch, 4, 1, 3, 8, device, torch.float16) for _ in range(2)],
+    )
+    if packed:
+        initialize_packed_stage_pools(context)
+    banks = get_stage_pools(context, source)
+    assert all(pool.unshared_key.device.type == "npu" for pool in banks)
+    for layer, pool in enumerate(banks):
+        pool.unshared_key.copy_(
+            torch.arange(pool.unshared_key.numel(), device=device).reshape_as(pool.unshared_key)
+            + layer * 100
+        )
+        pool.unshared_value.copy_(-pool.unshared_key)
+    target_banks = get_stage_pools(context, target)
+    if spare_rows:
+        # Sentinel values behind the active batch must survive the reorder.
+        for pool in target_banks:
+            pool.unshared_key[batch:].fill_(-4321)
+            pool.unshared_value[batch:].fill_(4321)
+    before = [(pool.unshared_key.clone(), pool.unshared_value.clone()) for pool in banks]
+    inactive_before = [
+        (pool.unshared_key[batch:].clone(), pool.unshared_value[batch:].clone())
+        for pool in target_banks
+    ]
+    parents = torch.tensor(
+        [
+            [
+                (source - 1 + row) % source,
+                row % source,
+                (source - 1 + row) % source,
+                row % source,
+            ][:target]
+            for row in range(batch)
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    reorder_stage_kv(context, source, target, parents, 2)
+    torch.npu.synchronize()
+    expected_parents = parents.cpu().tolist()
+    for layer, pool in enumerate(get_stage_pools(context, target)):
+        for row in range(batch):
+            for child, parent in enumerate(expected_parents[row]):
+                for name, index in (("unshared_key", 0), ("unshared_value", 1)):
+                    actual = getattr(pool, name)[row, child, :, :2]
+                    torch.testing.assert_close(
+                        actual.cpu(), before[layer][index][row, parent, :, :2].cpu(), rtol=0, atol=0
+                    )
+        if spare_rows:
+            for name, index in (("unshared_key", 0), ("unshared_value", 1)):
+                torch.testing.assert_close(
+                    getattr(pool, name)[batch:].cpu(),
+                    inactive_before[layer][index].cpu(),
+                    rtol=0,
+                    atol=0,
+                )
 
 
 pytestmark = pytest.mark.cpu_test

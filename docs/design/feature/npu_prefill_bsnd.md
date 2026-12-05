@@ -78,10 +78,10 @@ to the first keeps the total at 512 while requiring a 1024-slot capture.
 
 ## Validation
 
-The [BSND tests](../../../tests/v1/worker/test_npu_prefill_bsnd.py) cover shape
+The [BSND tests](../../../tests/v1/worker/test_prefill_bsnd_npu.py) cover shape
 selection, row order, compaction, fallback, buffer identity and the decline
 path; padding writes are checked indirectly through the compaction destination
-and the slot buffer. Run `python tools/pre_commit/mypy.py 3.12 tests/v1/worker/test_npu_prefill_bsnd.py`
+and the slot buffer. Run `python tools/pre_commit/mypy.py 3.12 tests/v1/worker/test_prefill_bsnd_npu.py`
 for the host regression file.
 
 ## Source map

@@ -3,10 +3,11 @@
 
 """Device-neutral constraint layouts.
 
-A layout answers three questions about a compiled catalog and nothing else:
-which tokens may extend a prefix, how many candidates that yields, and which
-operator tables represent one root. Backends consume the protocol; new
-layouts add a module here instead of editing the loader or the workers.
+A layout answers which tokens may extend a prefix, how many candidates that
+yields, and how a root is addressed. Operator tables stay with the CSR layout
+that defines the operator ABI, so a new layout only adds its query
+implementation. Backends consume the protocol; new layouts add a module here
+instead of editing the loader or the workers.
 
 A trie layout is not shipped yet: it needs sparse-matrix operators that are
 not available. ``tests/constraints/test_layout_parity.py`` keeps a test-local

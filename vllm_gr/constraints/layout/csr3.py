@@ -28,6 +28,8 @@ def csr3_table_set(table: ConstraintTable, trie_id: int) -> dict[str, np.ndarray
     the artifact.
     """
 
+    if type(trie_id) is not int:
+        raise ValueError(f"trie_id must be an integer, got {trie_id!r}")
     if not 0 <= trie_id < table.metadata.trie_count:
         raise ValueError("trie_id is outside the constraint table")
     if table.metadata.trie_count == 1:
@@ -80,6 +82,8 @@ class Csr3Layout:
         validate_constraint_table(self.table)
 
     def root_key(self, trie_id: int) -> int:
+        if type(trie_id) is not int:
+            raise ValueError(f"trie_id must be an integer, got {trie_id!r}")
         if not 0 <= trie_id < self.meta.trie_count:
             raise ValueError("trie_id is outside the constraint table")
         return trie_pair_key(trie_id, self.meta.vocab_size, 0, 0)
@@ -107,7 +111,12 @@ class Csr3Layout:
                 raise ValueError("multi-trie candidate counts require roots")
             trie_ids = np.zeros(count, dtype=np.int64)
         else:
-            trie_ids = np.asarray(roots, dtype=np.int64).reshape(-1)
+            roots_array = np.asarray(roots)
+            if roots_array.ndim != 1:
+                raise ValueError("roots must be a 1-D array")
+            if not np.issubdtype(roots_array.dtype, np.integer):
+                raise ValueError("roots must contain integers")
+            trie_ids = roots_array.astype(np.int64, copy=False)
             if trie_ids.size != count:
                 raise ValueError("roots must contain one Trie ID per row")
             if count and (trie_ids.min() < 0 or trie_ids.max() >= self.meta.trie_count):

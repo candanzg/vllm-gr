@@ -182,7 +182,7 @@ def make_load_model_with_constraint_backend(
                 if getattr(parallel, "tensor_parallel_size", 1) != 1:
                     # All ranks must retain the original full-logits collective path.
                     window = None
-                    cuda_backend.vocab_slice = None
+                    cuda_backend.disable_vocab_slice()
                     logger.info(
                         "vllm-gr: canonical CUDA vocabulary slicing disabled for TP>1; "
                         "using full-vocabulary projection"

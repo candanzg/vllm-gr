@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 def test_irregular_graph_parity(tmp_path):
     from vllm.inputs import tokens_input
 
-    from tests.kernels.test_gpu_dynamic_beam_model import build_tiny_engine
+    from tests.kernels.test_dynamic_beam_model_gpu import build_tiny_engine
     from vllm_gr.sampling_params import BeamSearchParams
 
     llm, _ = build_tiny_engine(tmp_path, capacity=16, dense_catalog=True)
@@ -89,7 +89,7 @@ def test_irregular_graph_parity(tmp_path):
 def test_uniform_result_limit_keeps_fixed_adapter(tmp_path, explicit_schedule):
     from vllm.inputs import tokens_input
 
-    from tests.kernels.test_gpu_dynamic_beam_model import build_tiny_engine
+    from tests.kernels.test_dynamic_beam_model_gpu import build_tiny_engine
     from vllm_gr.sampling_params import BeamSearchParams
 
     llm, _ = build_tiny_engine(tmp_path, capacity=16, dense_catalog=True)

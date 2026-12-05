@@ -71,7 +71,7 @@ def test_dynamic_matches_cpu_oracle(tmp_path):
     from transformers import LlamaForCausalLM
     from vllm.inputs import tokens_input
 
-    from tests.kernels.test_gpu_dynamic_beam_model import build_tiny_engine
+    from tests.kernels.test_dynamic_beam_model_gpu import build_tiny_engine
     from vllm_gr.sampling_params import BeamSearchParams
 
     llm, model_path = build_tiny_engine(tmp_path)

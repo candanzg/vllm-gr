@@ -107,7 +107,7 @@ def test_invalidated_decode_capture_aborts_in_isolated_process() -> None:
             sys.executable,
             "-c",
             (
-                "from tests.kernels.test_decode_graph_startup import "
+                "from tests.kernels.test_decode_graph_startup_gpu import "
                 "test_decode_capture_and_clean_fallback as run; run('invalidated')"
             ),
         ],

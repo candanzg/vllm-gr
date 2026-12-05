@@ -906,7 +906,7 @@ def test_sliced_head_non_divisible_vocab_peak_allocation():
     # CUDA allocation counters are process-wide. Run this measurement in a
     # fresh process so unrelated tests cannot free allocations after baseline.
     command = (
-        "from tests.kernels.test_gpu_beam_stage_runner import "
+        "from tests.kernels.test_beam_stage_runner_gpu import "
         "_assert_sliced_head_non_divisible_vocab_peak_allocation; "
         "_assert_sliced_head_non_divisible_vocab_peak_allocation()"
     )

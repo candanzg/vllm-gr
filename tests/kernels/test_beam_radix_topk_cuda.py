@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from tests.kernels.beam_runner_test_utils import make_request_runner as _runtime
-from tests.kernels.test_beam_search_runner_cuda import _write_kv
+from tests.kernels.test_beam_search_runner_gpu import _write_kv
 from vllm_gr.ops.cuda.beam_radix_topk import (
     allocate_beam_radix_scratch,
     beam_radix_topk_out,

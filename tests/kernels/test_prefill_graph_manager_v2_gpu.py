@@ -328,7 +328,7 @@ def test_real_cuda_invalidation_is_fatal_in_isolated_process() -> None:
             "-c",
             (
                 "import pytest; "
-                "from tests.kernels.test_prefill_graph_manager_v2 import "
+                "from tests.kernels.test_prefill_graph_manager_v2_gpu import "
                 "test_native_capture_replay_fixed_output_and_piecewise_recovery as run; "
                 "run(pytest.MonkeyPatch(), 'invalidated')"
             ),

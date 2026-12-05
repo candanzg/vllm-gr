@@ -23,7 +23,7 @@ pytestmark = pytest.mark.cpu_test
 
 ROOT = REPO_ROOT
 RUNNER = ROOT / "tools/ci/run_test_level.sh"
-INPROC = "tests/kernels/test_gpu_dynamic_beam_model.py"
+INPROC = "tests/kernels/test_dynamic_beam_model_gpu.py"
 
 
 @pytest.mark.l1

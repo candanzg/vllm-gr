@@ -365,6 +365,50 @@ class TestBeamAttentionVllmApiContract(unittest.TestCase):
                 ) == ("vllm_gr.v1.attention.backends.cuda.beam_attn.CudaBeamAttentionBackend")
                 assert CudaGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
 
+    @pytest.mark.l1
+    @pytest.mark.npu_test
+    def test_ascend_platform_routes_gr_engines_to_beam_class(self):
+        """Ascend GR engines resolve their backend-specific Beam class.
+
+        ``AscendGRPlatform`` inherits ``GRPlatform.get_attn_backend_cls`` and
+        resolves GR engines to ``AscendBeamAttentionBackend``, mirroring the
+        CUDA case, while deferring to the Ascend platform for every other
+        engine.
+        """
+        vllm_ascend = pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        from vllm_gr.config import GRAttentionBackend, GRConfig
+        from vllm_gr.platforms.ascend.platform import AscendGRPlatform
+
+        beam_config = VllmConfig()
+        GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
+        # An ordinary engine that uses the native CUSTOM slot.
+        native_custom = VllmConfig()
+        native_custom.attention_config.backend = AttentionBackendEnum.CUSTOM
+
+        with mock.patch.object(
+            vllm_ascend.platform.NPUPlatform,
+            "get_attn_backend_cls",
+            return_value="vendor.answer",
+        ):
+            # No engine is being built.
+            assert (
+                AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                == "vendor.answer"
+            )
+            with set_current_vllm_config(native_custom):
+                assert (
+                    AscendGRPlatform.get_attn_backend_cls(AttentionBackendEnum.CUSTOM, object())
+                    == "vendor.answer"
+                )
+            with set_current_vllm_config(beam_config):
+                assert AscendGRPlatform.get_attn_backend_cls(
+                    AttentionBackendEnum.CUSTOM, object()
+                ) == ("vllm_gr.v1.attention.backends.ascend.beam_attn.AscendBeamAttentionBackend")
+                assert AscendGRPlatform.get_attn_backend_cls(None, object()) == "vendor.answer"
+
     def test_backend_pins_ascend_kv_cache_shape(self):
         """vLLM 0.30 dropped the base-class method; the NPU runner calls it."""
         from vllm import envs as vllm_envs

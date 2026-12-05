@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -51,8 +50,4 @@ class ConstraintLayout(Protocol):
 
     def root_key(self, trie_id: int) -> int:
         """Integer key that namespaces one root inside the layout."""
-        ...
-
-    def table_set(self, trie_id: int) -> Mapping[str, np.ndarray]:
-        """Operator tables for one root, in the operator's ABI order."""
         ...

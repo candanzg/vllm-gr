@@ -15,7 +15,11 @@ import pytest
 
 from tests.helpers.processes import stop_process_group
 
-pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+pytestmark = [
+    pytest.mark.cpu_test,
+    pytest.mark.l1,
+    pytest.mark.skipif(sys.platform != "linux", reason="worker liveness check reads /proc"),
+]
 
 
 @pytest.mark.parametrize("leader_exits", [False, True])

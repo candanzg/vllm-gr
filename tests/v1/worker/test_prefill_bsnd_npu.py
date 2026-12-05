@@ -4,7 +4,7 @@
 
 Execute selected real methods via AST extraction to avoid importing the NPU
 runtime. Tensor doubles test ownership/routing, not kernel correctness.
-Run from the repository root: python -m tests.v1.worker.test_npu_prefill_bsnd
+Run from the repository root: python -m tests.v1.worker.test_prefill_bsnd_npu
 """
 
 import ast
@@ -455,7 +455,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-# `python -m tests.v1.worker.test_npu_prefill_bsnd` must keep working without pytest.
+# `python -m tests.v1.worker.test_prefill_bsnd_npu` must keep working without pytest.
 try:
     import pytest
 except ImportError:

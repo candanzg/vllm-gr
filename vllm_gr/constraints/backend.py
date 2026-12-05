@@ -31,10 +31,12 @@ class Capabilities:
     """What one built backend can do, so callers stop probing with ``getattr``.
 
     Flags describe the constructed instance, not the device family. For
-    example, ``sliced_logits`` is true only when this instance was built with
-    a token window narrower than the table vocabulary, and ``host_routing``
-    is true only when this instance accepts ``HostRoots`` without a device
-    readback. A backend that could support a flag under other construction
+    example, ``sliced_logits`` is true only when this instance accepts logits
+    narrower than the artifact vocabulary at construction, either as a
+    contiguous token window (CUDA) or as a compact stage vocabulary (NPU),
+    and ``host_routing`` is true only when this instance consumes
+    ``HostRoots`` natively on the host without transferring routing IDs to
+    the device. A backend that could support a flag under other construction
     options still reports ``False`` here.
     """
 
@@ -184,11 +186,14 @@ def metadata_from_request(request: SelectionRequest) -> ConstraintMetadata:
     if isinstance(request.routing, DeviceRoots):
         trie_ids = request.routing.roots
     elif isinstance(request.routing, HostRoots):
-        trie_ids = torch.tensor(
-            request.routing.roots, dtype=torch.int32, device=request.prefixes.device
-        )
-    else:
+        roots = request.routing.roots
+        if not isinstance(roots, tuple) or any(type(root) is not int for root in roots):
+            raise ValueError("HostRoots must be a tuple of int root IDs")
+        trie_ids = torch.tensor(roots, dtype=torch.int32, device=request.prefixes.device)
+    elif isinstance(request.routing, SingleRoot):
         trie_ids = None
+    else:
+        raise TypeError(f"unsupported selection routing {type(request.routing).__name__}")
     return ConstraintMetadata(
         prefix_token_ids=request.prefixes,
         temperatures=request.temperatures,

@@ -2861,3 +2861,15 @@ def test_dynamic_npu_cases_use_public_engine_configuration(
         )
     assert [config.beam_graph_enabled for config in observed] == [False, True, True]
     assert [config.beam_graph_widths for config in observed] == [(8, 16, 32), (8, 16, 32), None]
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_npu_worker_graph_stats_hook_is_the_shared_function() -> None:
+    """The engine reads Beam graph statistics through this named worker attribute."""
+    pytest.importorskip("vllm_ascend", reason="Ascend runtime is not installed")
+    from vllm_gr.v1.worker.npu.worker import AscendGRWorker
+
+    assert (
+        AscendGRWorker.get_gr_beam_graph_runtime_stats is _gr_context.get_beam_graph_runtime_stats
+    )

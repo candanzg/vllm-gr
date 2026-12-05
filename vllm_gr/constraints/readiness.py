@@ -52,6 +52,9 @@ class StageVocabLike(Protocol):
 def synchronize(device: torch.device) -> None:
     """Synchronize the current stream on the device that owns the probe."""
 
+    if device.type == "cpu":
+        # Host readiness has no device stream to wait on.
+        return
     torch.accelerator.current_stream(device).synchronize()
 
 

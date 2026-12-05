@@ -187,7 +187,7 @@ def _upload_npu_backend(
             max_rows=max_rows,
             host_memory_bytes=0,
             device_memory_bytes=_unique_storage_bytes(device_tables),
-            capabilities=Capabilities(host_routing=True),
+            capabilities=Capabilities(host_routing=True, sliced_logits=stage_vocab is not None),
         )
         backend = NPUConstraintBackend(
             first_token_ids=trie_tables[0][0],

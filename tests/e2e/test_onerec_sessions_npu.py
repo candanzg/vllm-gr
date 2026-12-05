@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +31,7 @@ from tests.helpers.onerec_npu import (
 )
 from tests.helpers.onerec_npu import prompt_tokens as _prompt_tokens
 from tests.helpers.paths import REPO_ROOT
+from tests.helpers.processes import stop_process_group
 
 require_npu(allow_module_level=True)
 
@@ -280,12 +280,9 @@ def _run_subprocess(tmp_path: Path, *, constrained: bool, in_process: bool) -> N
         try:
             assert process.wait(timeout=600) == 0, "NPU OneRec session E2E subprocess failed"
         finally:
-            if process.poll() is None:
-                if os.name == "posix":
-                    getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
-                else:
-                    process.kill()
-                process.wait()
+            # Workers may outlive a leader that exited early, so always signal
+            # the whole process group instead of checking poll() first.
+            stop_process_group(process)
 
 
 @pytest.mark.l3

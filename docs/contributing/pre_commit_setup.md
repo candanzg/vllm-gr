@@ -70,5 +70,5 @@ the CUDA and Ascend worker contracts use `follow_imports = "skip"` to
 isolate runtime dependencies. The hook prints each group's file count.
 
 See the [CUDA stage hooks contract](../design/module/model_runner_v2.md#cuda-stage-hooks-contract),
-the [CUDA stage typing tests](../../tests/tools/test_cuda_stage_typing.py)
+the [CUDA stage typing tests](../../tests/tools/test_stage_typing_gpu.py)
 and the [checker routing tests](../../tests/tools/test_mypy_hook.py).

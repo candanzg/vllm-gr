@@ -794,3 +794,205 @@ def test_gather_shared_blocks_bounds_fixed_width_table() -> None:
     )
     assert full_key.shape[0] == table.shape[0] * table.shape[1]
     assert tuple(full_table.shape) == tuple(table.shape)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("bound", [1, 3, 8, 9])  # type: ignore[misc]
+def test_gather_shared_blocks_interleaved_pool_mid_bound(bound: int) -> None:
+    """The K/V-interleaved pool-base gather honours a partial column bound.
+
+    Duplicated and reordered block references must land at
+    ``row * width + column`` in the gathered K and V halves, exactly as the
+    remapped ``row * width + col`` table promises the kernel, and a bound at or
+    above the table width must copy the whole table.
+    """
+    num_blocks, block, heads, head_dim = 16, 4, 2, 8
+    pool = torch.arange(num_blocks * 2 * block * heads * head_dim, dtype=torch.float32).reshape(
+        num_blocks, 2, block, heads, head_dim
+    )
+    # K and V as strided halves of one device allocation, as vllm-ascend 0.30.
+    pool = pool.to(DEVICE)
+    key_cache, value_cache = pool[:, 0], pool[:, 1]
+    assert beam_attn_npu_xllm.interleaved_pool_base(key_cache, value_cache) is not None
+    table = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [5, 4, 5, 9, 9, 1, 0, 3]], dtype=torch.int32)
+    table = table.to(DEVICE)
+
+    gathered_key, gathered_value, remapped = beam_attn_npu_xllm._gather_shared_blocks(
+        key_cache, value_cache, table, bound
+    )
+
+    width = bound if 0 < bound < table.shape[1] else table.shape[1]
+    assert tuple(gathered_key.shape) == (table.shape[0] * width, block, heads, head_dim)
+    assert gathered_key.is_contiguous() and gathered_value.is_contiguous()
+    assert remapped.equal(
+        torch.arange(table.shape[0] * width, dtype=torch.int32, device=DEVICE).reshape(-1, width)
+    )
+    cpu_pool, cpu_table = pool.cpu(), table.cpu()
+    for row in range(table.shape[0]):
+        for column in range(width):
+            block_id = int(cpu_table[row, column])
+            assert gathered_key[row * width + column].cpu().equal(cpu_pool[block_id, 0])
+            assert gathered_value[row * width + column].cpu().equal(cpu_pool[block_id, 1])
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_xllm_cascade_attention_graph_replay_reads_step_prefix_and_pool() -> None:
+    """A captured fused xllm decode replays with a refreshed step, prefix and pool.
+
+    The step count, shared prefix lengths and prefix block table are read from
+    fixed-address device buffers at replay, and the K/V-interleaved cache forces
+    the capture-time shared-block gather. Every replay must equal the FP32
+    reference for the refreshed state, as must the eager call before capture.
+    """
+    torch.manual_seed(517)
+    batch_size, beam_width, prefix_len = 2, 4, 256
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+    blocks = prefix_len // BLOCK_SIZE
+    context = BeamAttentionContext(
+        max_batch=batch_size,
+        max_beams=beam_width,
+        num_kv_heads=NUM_KV_HEADS,
+        max_decode_steps=MAX_DECODE_STEPS,
+        head_dim=HEAD_DIM,
+        num_layers=NUM_LAYERS,
+        device=DEVICE,
+        dtype=DTYPE,
+    )
+    request_ids = tuple(f"replay_{index}" for index in range(batch_size))
+    sessions = []
+    for request_id in request_ids:
+        slot = context.registry.allocate(request_id, beam_width=beam_width, prefix_len=prefix_len)
+        session = BeamSearchSession(session_id=request_id, slot=slot, context=context)
+        session.begin_session(beam_width=beam_width, prefix_len=prefix_len)
+        sessions.append(session)
+    execution = BeamBatchExecutionView(
+        session_id="replay_batch",
+        dispatch_id=0,
+        stage_index=1,
+        kind="decode",
+        decode_step=0,
+        owner_generation=0,
+        request_ids=request_ids,
+        num_prompt_tokens_by_request=(prefix_len,) * batch_size,
+        beam_width=beam_width,
+        produces_output=True,
+    )
+    batch = NPUBeamExecutionBatch(execution, sessions)
+    rows = batch_size * beam_width
+    num_blocks = batch_size * blocks + 4
+    pool_kv = torch.zeros(num_blocks, 2, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=DTYPE)
+    pool_kv[:, 0] = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=DTYPE) * 0.5
+    pool_kv[:, 1] = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, dtype=DTYPE) * 0.5
+    pool_kv = pool_kv.to(DEVICE)
+    key_cache, value_cache = pool_kv[:, 0], pool_kv[:, 1]
+    assert not key_cache.is_contiguous()
+    table = torch.tensor([[3, 1], [5, 2]], dtype=torch.int32)
+    query = (torch.randn(rows, NUM_HEADS, HEAD_DIM, dtype=DTYPE) * 0.5).to(DEVICE)
+    pool = batch.pools[0]
+    pool.unshared_key[0] = (
+        torch.randn(rows, NUM_KV_HEADS, MAX_DECODE_STEPS, HEAD_DIM, dtype=DTYPE) * 0.5
+    ).to(DEVICE)
+    pool.unshared_value[0] = (
+        torch.randn(rows, NUM_KV_HEADS, MAX_DECODE_STEPS, HEAD_DIM, dtype=DTYPE) * 0.5
+    ).to(DEVICE)
+    context.decode_step_1based_buf.fill_(1)
+    metadata = _build_incremental_metadata(
+        beam_width=beam_width,
+        prefix_len=prefix_len,
+        decode_step=0,
+        session=batch,
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        block_tables=table.to(DEVICE),
+        request_ids=request_ids,
+    )
+    assert tuple(metadata.prefix_block_table.shape) == (batch_size, blocks)
+    # The production builder runs with fixed buffers whenever beam_max_width is
+    # configured and supplies this device buffer; the eager test helper leaves
+    # it None, which would freeze a fresh tensor into the captured graph.
+    metadata.prefix_seqlens_kv_device = torch.full(
+        (batch_size,), prefix_len, dtype=torch.int32, device=DEVICE
+    )
+    output = torch.zeros_like(query)
+
+    def run() -> None:
+        beam_attn_npu_xllm.cascade_attention(
+            output=output,
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            attn_metadata=metadata,
+            sliding_window_size=None,
+            scale=scale,
+            logits_soft_cap=0.0,
+            s_aux=None,
+            alibi_slopes=None,
+            beam_pool=pool,
+        )
+
+    def expected(step: int, lengths: list[int], live_table: torch.Tensor) -> torch.Tensor:
+        cpu_cache, cpu_history_k, cpu_history_v = (
+            pool_kv.cpu(),
+            pool.unshared_key.cpu()[0],
+            pool.unshared_value.cpu()[0],
+        )
+        out = torch.empty(rows, NUM_HEADS, HEAD_DIM)
+        for request in range(batch_size):
+            blocks_ = live_table[request].long()
+            prefix_k = (
+                cpu_cache[blocks_, 0]
+                .reshape(-1, NUM_KV_HEADS, HEAD_DIM)[: lengths[request]]
+                .float()
+            )
+            prefix_v = (
+                cpu_cache[blocks_, 1]
+                .reshape(-1, NUM_KV_HEADS, HEAD_DIM)[: lengths[request]]
+                .float()
+            )
+            for beam in range(beam_width):
+                row = request * beam_width + beam
+                keys = torch.cat([prefix_k, cpu_history_k[row, :, :step].float().permute(1, 0, 2)])
+                values = torch.cat(
+                    [prefix_v, cpu_history_v[row, :, :step].float().permute(1, 0, 2)]
+                )
+                scores = torch.einsum("hd,khd->hk", query[row].cpu().float(), keys) * scale
+                out[row] = torch.einsum("hk,khd->hd", scores.softmax(-1), values)
+        return out
+
+    states = [
+        (1, [256, 256], table),
+        (2, [200, 256], torch.tensor([[4, 3], [2, 0]], dtype=torch.int32)),
+        (3, [128, 37], torch.tensor([[1, 1], [3, 5]], dtype=torch.int32)),
+        (1, [256, 256], table),
+    ]
+    try:
+        with torch.inference_mode():
+            run()
+            torch.npu.synchronize()
+            torch.testing.assert_close(
+                output.cpu().float(), expected(1, [256, 256], table), atol=2e-2, rtol=0
+            )
+            for _ in range(2):
+                run()
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, capture_error_mode="global"):
+                run()
+            for step, lengths, live_table in states:
+                context.decode_step_1based_buf.fill_(step)
+                metadata.prefix_seqlens_kv_device.copy_(torch.tensor(lengths, dtype=torch.int32))
+                metadata.prefix_block_table.copy_(live_table.to(DEVICE))
+                # Reordered beam histories at a stable address, as after selection.
+                for history in (pool.unshared_key[0], pool.unshared_value[0]):
+                    history.copy_(history.roll(1, 0))
+                output.fill_(7.0)
+                graph.replay()
+                torch.npu.synchronize()
+                replayed = output.cpu().clone()
+                torch.testing.assert_close(
+                    replayed.float(), expected(step, lengths, live_table), atol=2e-2, rtol=0
+                )
+                assert not torch.any(replayed == 7.0)
+    finally:
+        batch.end_session()

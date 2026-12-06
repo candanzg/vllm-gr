@@ -94,7 +94,7 @@ request's cached and scheduled tokens before setting an override.
 ## Validation
 
 The [V2 runner tests](../../../tests/v1/worker/test_prefill_graph_runner_v2_gpu.py)
-cover bucket selection and replay fallback; the [dense Prefill tests](../../../tests/kernels/attention/test_beam_dense_prefill.py)
+cover bucket selection and replay fallback; the [dense Prefill tests](../../../tests/kernels/attention/test_beam_dense_prefill_gpu.py)
 compare attention outputs on CUDA.
 
 ## Source map

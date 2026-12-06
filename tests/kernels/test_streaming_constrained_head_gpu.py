@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.helpers.gr_config import engine_config
-from tests.kernels.test_rec_constrained_topk_cuda import _wide_window_inputs
+from tests.kernels.test_rec_constrained_topk_gpu import _wide_window_inputs
 from tests.v1.worker.test_streaming_constrained_head import plain_head
 from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
 from vllm_gr.ops.cuda.rec_constrained_topk import (

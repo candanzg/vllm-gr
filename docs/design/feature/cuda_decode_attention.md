@@ -105,8 +105,8 @@ before treating a comparison as evidence.
 ## Validation
 
 The [prefix planner](../../../tests/v1/attention/test_beam_prefix_policy.py),
-[segmented attention](../../../tests/kernels/attention/test_beam_prefix_segmented.py)
-and [suffix](../../../tests/kernels/attention/test_beam_short_suffix.py) tests
+[segmented attention](../../../tests/kernels/attention/test_beam_prefix_segmented_gpu.py)
+and [suffix](../../../tests/kernels/attention/test_beam_short_suffix_gpu.py) tests
 cover calibration, ragged prefixes, empty segments, replay, and parity with
 packed FA2 and an independent dense reference.
 

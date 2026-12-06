@@ -60,6 +60,10 @@ git -C "$repo_root" rev-parse HEAD | tee "$output_dir/commit.txt"
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv \
     | tee "$output_dir/gpu.csv" || true
+elif command -v npu-smi >/dev/null 2>&1; then
+  # Ascend hosts have no nvidia-smi; keep the same identity artifact name so
+  # the measurement reader stays platform-neutral.
+  npu-smi info | tee "$output_dir/gpu.csv" || true
 fi
 python "$driver" prepare "${args[@]}"
 cat "$output_dir/setup.json"

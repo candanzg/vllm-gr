@@ -43,6 +43,42 @@ RECALL_PREFILL_BUCKETS = (
 RECALL_PREFILL_KV_BOUND = 8192
 
 
+def _accelerator_name() -> str:
+    """Name the visible accelerator without assuming a CUDA runtime."""
+    import torch
+
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_name(0)
+    import torch_npu  # noqa: F401
+
+    return torch_npu.npu.get_device_name(0)
+
+
+def _accelerator_memory() -> tuple[str, int, int, str, str]:
+    """Return (name, free, total, visibility env, visibility value)."""
+    import torch
+
+    if torch.cuda.is_available():
+        free_bytes, total_bytes = torch.cuda.mem_get_info(0)
+        return (
+            torch.cuda.get_device_name(0),
+            free_bytes,
+            total_bytes,
+            "CUDA_VISIBLE_DEVICES",
+            os.environ.get("CUDA_VISIBLE_DEVICES", "all"),
+        )
+    import torch_npu  # noqa: F401
+
+    free_bytes, total_bytes = torch_npu.npu.mem_get_info(0)
+    return (
+        torch_npu.npu.get_device_name(0),
+        free_bytes,
+        total_bytes,
+        "ASCEND_RT_VISIBLE_DEVICES",
+        os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "all"),
+    )
+
+
 def recall_prefill_buckets(token_budget: int) -> list[int]:
     end = bisect_left(RECALL_PREFILL_BUCKETS, token_budget)
     if end == len(RECALL_PREFILL_BUCKETS):
@@ -59,6 +95,8 @@ def recall_gr_config(
     artifact_digest: str,
     tokenizer_digest: str,
 ) -> dict[str, object]:
+    from vllm.platforms import current_platform
+
     return {
         "beam_width": [beam_width] * 3,
         "candidate_width": [beam_width] * 3,
@@ -70,7 +108,7 @@ def recall_gr_config(
         "prefill_kv_bound": RECALL_PREFILL_KV_BOUND,
         "constraint_mode": "table",
         "constraint_table": {
-            "backend": "cuda",
+            "backend": current_platform.device_type,
             "max_top_k": beam_width,
             "path": str(artifact.resolve()),
             "format": "constraint_table_v1",
@@ -112,16 +150,13 @@ def memory_utilization_for_budget(free_bytes, total_bytes, requested=None):
 
 
 def resolve_memory_utilization(requested):
-    import torch
-
-    # Logical cuda:0 follows CUDA_VISIBLE_DEVICES, including UUID selections.
-    free_bytes, total_bytes = torch.cuda.mem_get_info(0)
+    name, free_bytes, total_bytes, visible_env, visible = _accelerator_memory()
     utilization = memory_utilization_for_budget(free_bytes, total_bytes, requested)
     logger.info(
-        "CUDA_VISIBLE_DEVICES=%s cuda:0 (%s): free=%.2f GiB total=%.2f GiB; "
-        "gpu_memory_utilization=%.3f budget=%.2f GiB (%s)",
-        os.environ.get("CUDA_VISIBLE_DEVICES", "all"),
-        torch.cuda.get_device_name(0),
+        "%s=%s %s: free=%.2f GiB total=%.2f GiB; gpu_memory_utilization=%.3f budget=%.2f GiB (%s)",
+        visible_env,
+        visible,
+        name,
         free_bytes / 2**30,
         total_bytes / 2**30,
         utilization,
@@ -542,8 +577,8 @@ def main():
                     catalog_path=str(args.catalog_path),
                     engine_config=engine_config,
                     runtime_provenance={
-                        "accelerator": torch.cuda.get_device_name(0),
-                        "cuda": torch.version.cuda,
+                        "accelerator": _accelerator_name(),
+                        **({"cuda": torch.version.cuda} if torch.cuda.is_available() else {}),
                         "torch": torch.__version__,
                         "vllm": version("vllm"),
                         "python": platform.python_version(),

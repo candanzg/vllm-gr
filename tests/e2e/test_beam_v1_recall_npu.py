@@ -114,14 +114,18 @@ def test_beam_v1_recall_npu(tmp_path: Path) -> None:
         pytest.fail("A configured Recall gate requires one screening run or at least three runs")
 
     model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
-    if Path(model).is_dir():
-        pytest.fail("A calibrated Recall gate requires the pinned model snapshot")
     revision = os.environ.get(
         "V1_RECALL_MODEL_REVISION", "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
     )
-    from huggingface_hub import snapshot_download
+    if Path(model).is_dir():
+        if baseline is not None:
+            pytest.fail("A calibrated Recall gate requires the pinned model snapshot")
+        model_path = Path(model).resolve()
+        revision = ""
+    else:
+        from huggingface_hub import snapshot_download
 
-    model_path = snapshot_download(repo_id=model, revision=revision)
+        model_path = snapshot_download(repo_id=model, revision=revision)
     dataset, triples = _prepare_inputs(tmp_path)
     # Compiled constraint tables stay in pytest's temporary directory, outside
     # the uploaded results tree.
@@ -175,8 +179,7 @@ def test_beam_v1_recall_npu(tmp_path: Path) -> None:
                     "benchmarks.beam_search.measure_onerec_recall",
                     "--model",
                     str(model_path),
-                    "--model-revision",
-                    revision,
+                    *(["--model-revision", revision] if revision else []),
                     *memory_args,
                     "--dataset-path",
                     str(dataset),

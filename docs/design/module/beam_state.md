@@ -103,8 +103,8 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | Test | Coverage |
 | --- | --- |
 | [CPU state tests](../../../tests/v1/beam/test_beam_state.py) | Allocation, aliasing, capacity and reset. This module runs on CPU and does not exercise device updates. |
-| [CUDA runner tests](../../../tests/kernels/test_beam_search_runner_cuda.py) | Device state updates, ordering, error handling and retirement events. |
-| [Worker lifecycle tests](../../../tests/kernels/test_gpu_beam_stage_lifecycle.py) | Completion and resource retirement. |
+| [CUDA runner tests](../../../tests/kernels/test_beam_search_runner_gpu.py) | Device state updates, ordering, error handling and retirement events. |
+| [Worker lifecycle tests](../../../tests/kernels/test_beam_stage_lifecycle_gpu.py) | Completion and resource retirement. |
 | [Workspace tests](../../../tests/v1/worker/test_postprocess_workspace_gpu.py) | Workspace prewarming, bucket reuse and memory accounting. |
 | [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py) | OneRec Beam behavior through the Ascend ModelRunner V1 path. |
 

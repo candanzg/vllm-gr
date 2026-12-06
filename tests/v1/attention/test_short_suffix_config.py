@@ -633,7 +633,7 @@ def _run_cascade(monkeypatch: pytest.MonkeyPatch, case: SimpleNamespace) -> list
         output.copy_(prefix + 50)
 
     # Routing is tested on CPU; numerical/device-length repair is exercised
-    # with actual CUDA backends in test_beam_short_suffix.py.
+    # with actual CUDA backends in test_beam_short_suffix_gpu.py.
     def clear_empty(state: Any, cu_q: torch.Tensor, lengths: torch.Tensor) -> Any:
         assert torch.all(lengths > 0)
         return state

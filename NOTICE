@@ -31,7 +31,7 @@ Local files adapted from vLLM, with the upstream path at the revision above:
     vllm/benchmarks/lib/endpoint_request_func.py
   collect_env.py
     vllm/collect_env.py
-  tests/kernels/attention/test_beam_short_suffix.py
+  tests/kernels/attention/test_beam_short_suffix_gpu.py
     tests/kernels/test_compressor_kv_cache.py
   tools/pre_commit/check_spdx_header.py
     tools/pre_commit/check_spdx_header.py

@@ -204,7 +204,7 @@ patches:
   activation: CudaGRWorker.init_device installs bulk array staging before native V2 buffer construction; native
     Worker and ModelRunner execution methods are no longer mutated
   validator_or_test:
-  - tests/kernels/test_gr_prefill_v2.py
+  - tests/kernels/test_gr_prefill_v2_gpu.py
   - tests/v1/worker/test_model_runner_patch.py
   process_roles:
   - gpu_worker

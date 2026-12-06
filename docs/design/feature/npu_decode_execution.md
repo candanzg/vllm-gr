@@ -182,7 +182,7 @@ python -m pytest tests/v1/engine/test_unconstrained_beam_npu.py \
   tests/kernels/test_sid_stage_topk_npu.py
 ```
 
-The [Ascend attention parity tests](../../../tests/kernels/test_beam_attn_npu_xllm_parity.py)
+The [Ascend attention parity tests](../../../tests/kernels/test_beam_attn_xllm_parity_npu.py)
 compare xllm with cascade; the [binding tests](../../../tests/ops/npu/test_npu_xattention_out_binding.py)
 cover discovery of the optional `vllm_gr_xattention_out_ext` extension.
 

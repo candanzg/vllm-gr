@@ -76,8 +76,8 @@ Select the runner through the [ModelRunner setting](../../configuration/README.m
 
 | Test | Coverage |
 | --- | --- |
-| [Worker lifecycle tests](../../../tests/kernels/test_gpu_beam_stage_lifecycle.py) | Completion, cancellation and retirement. |
-| [Multibatch graph tests](../../../tests/kernels/test_v2_multibatch_graphs.py) | Batch switching and replay. |
+| [Worker lifecycle tests](../../../tests/kernels/test_beam_stage_lifecycle_gpu.py) | Completion, cancellation and retirement. |
+| [Multibatch graph tests](../../../tests/kernels/test_v2_multibatch_graphs_gpu.py) | Batch switching and replay. |
 | [V2 patch tests](../../../tests/v1/worker/test_model_runner_v2_patch_gpu.py) | Input adaptation and native output completion. |
 | [Stage binding tests](../../../tests/v1/worker/test_model_runner_stage_binding.py) | Concrete Runner stage dispatch and execute/sample ownership. |
 

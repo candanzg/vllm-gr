@@ -143,6 +143,27 @@ def _run_x_attention(
         (2, 128, [256, 128], 4, 6),
         (1, 128, [256], 5, 6),
         (2, 128, [256, 128], 5, 6),
+        # Narrow beam widths and non-block-aligned shared lengths: the pool
+        # rows and the shared prefix are cut at token, not block, granularity.
+        # The vendor coverage starts at width 128 and x_attention diverges from
+        # the fp32 reference at width 1 on this CANN build, so keep that
+        # geometry visible as a strict xfail instead of asserting it works.
+        pytest.param(
+            1,
+            1,
+            [128],
+            1,
+            2,
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="xllm-ops x_attention diverges from the reference at Beam width 1; "
+                "vendor coverage starts at width 128",
+            ),
+        ),
+        (1, 4, [37], 1, 3),
+        (1, 7, [129], 2, 3),
+        (2, 3, [37, 200], 1, 3),
+        (2, 4, [255, 1], 3, 4),
     ],
 )
 def test_x_attention_npu_matches_reference(

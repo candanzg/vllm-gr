@@ -7,7 +7,7 @@
 import pytest
 import torch
 
-from tests.kernels.test_rec_constrained_topk_cuda import _wide_window_inputs
+from tests.kernels.test_rec_constrained_topk_gpu import _wide_window_inputs
 from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked as select,
 )

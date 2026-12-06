@@ -71,3 +71,17 @@ steps:
         command: >-
           python -m pytest -sv --run-slow --strict-test-levels
           -m 'l4 and npu_test' tests/e2e/test_onerec_video_benchmark.py
+
+      - label: "OneRec NPU Accuracy (multi-batch and decode modes)"
+        key: l4-npu-onerec-accuracy
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 120
+        mirror_hardwares: a2b3_npu_1
+        command: >-
+          mkdir -p results &&
+          pytest
+          --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+          --basetemp=results/onerec-npu-accuracy
+          tests/e2e/test_onerec_accuracy_npu.py
+        artifact_paths:
+          - "results/onerec-npu-accuracy/**/*.json"

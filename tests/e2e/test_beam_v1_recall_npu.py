@@ -197,6 +197,7 @@ def test_beam_v1_recall_npu(tmp_path: Path) -> None:
                     "128",
                     "--temperature",
                     "0.6",
+                    "--enforce-eager",
                     "--result-dir",
                     str(run_dir),
                 ],

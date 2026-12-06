@@ -287,6 +287,11 @@ def parse_args():
         default=None,
         help="Fraction of total VRAM; default auto: cap at 0.3 and reserve free-memory headroom",
     )
+    parser.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        help="Disable graph capture for the measurement",
+    )
     parser.add_argument("--result-dir", type=Path, required=True)
     parser.add_argument(
         "--validate-only", action="store_true", help="Load/tokenize data without an engine"
@@ -420,16 +425,19 @@ def main():
         "prefill_kv_bound": str(RECALL_PREFILL_KV_BOUND),
         "v1_startup_capture_batch_size": str(args.batch_size),
     }
+    # CANN operators such as AddRmsNormBias require 128-aligned token counts;
+    # the per-task prefill budget is not always aligned.
+    batched_token_budget = max(args.max_model_len, max_prefill_budget)
     engine_config = {
         "async_scheduling": True,
         "enable_prefix_caching": True,
         "enable_chunked_prefill": False,
         "max_model_len": args.max_model_len,
-        "max_num_batched_tokens": max(args.max_model_len, max_prefill_budget),
+        "max_num_batched_tokens": ((batched_token_budget + 127) // 128) * 128,
         "max_num_seqs": max(args.n, args.batch_size),
         "max_logprobs": args.n * 2,
         "gpu_memory_utilization": args.gpu_memory_utilization,
-        "enforce_eager": False,
+        "enforce_eager": args.enforce_eager,
         "dtype": "auto",
         "seed": 0,
     }

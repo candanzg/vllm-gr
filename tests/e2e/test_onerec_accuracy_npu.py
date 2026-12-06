@@ -105,6 +105,9 @@ def _run_accuracy(
             "--use-beam-search",
             "--n",
             str(BEAM_WIDTH),
+            # Accuracy is graph-independent; eager keeps B=2/4 and both decode
+            # modes inside shared 60.96 GiB cards where capture OOMs.
+            "--enforce-eager",
             "--batch-size",
             str(batch_size),
             "--num-prompts",

@@ -85,3 +85,33 @@ steps:
           tests/e2e/test_onerec_accuracy_npu.py
         artifact_paths:
           - "results/onerec-npu-accuracy/**/*.json"
+
+      - label: "OneRec NPU Beam V1 Recall"
+        key: l4-npu-onerec-recall
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 240
+        mirror_hardwares: a2b3_npu_1
+        env:
+          V1_RECALL_OUTPUT_DIR: results/onerec-npu-recall
+          V1_RECALL_REPEATS: "1"
+        command: >-
+          pytest
+          --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+          tests/e2e/test_beam_v1_recall_npu.py
+        artifact_paths:
+          - "results/onerec-npu-recall/**/*.json"
+          - "results/onerec-npu-recall/**/*.log"
+
+      - label: "OneRec NPU Beam V1 Performance"
+        key: l4-npu-onerec-performance
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 120
+        mirror_hardwares: a2b3_npu_1
+        env:
+          V1_PERF_OUTPUT_DIR: results/onerec-npu-performance
+        command: >-
+          pytest
+          --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+          tests/e2e/test_beam_v1_performance_npu.py
+        artifact_paths:
+          - "results/onerec-npu-performance/**/*.json"

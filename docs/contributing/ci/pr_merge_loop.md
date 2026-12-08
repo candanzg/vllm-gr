@@ -31,6 +31,13 @@ Both paths of a rename must qualify. GitHub still runs the applicable
 documentation and static checks. Buildkite runs its usual steps for mixed
 changes, an unresolved diff, and pushes to `main`.
 
+The CUDA and NPU `ready` pipelines each run a single L2 OneRec offline/online
+parity case on their respective devices. Both start separate engines with
+separate compile caches and compare ordered beam tokens and scores for one
+prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
+default capture batch sizes. The NPU case uses ModelRunner V1 with Ascend graph
+replay. Broader OneRec coverage runs in L3 Merge.
+
 ### Buildkite nightly tests
 
 The [CUDA nightly](../../../.buildkite/test-cuda-nightly.yml) and

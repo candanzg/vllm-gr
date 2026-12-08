@@ -15,6 +15,7 @@ actual TND and Beam FULL replay, and same-shape scores against native controls.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -22,12 +23,13 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import patch
 
 import pytest
 
 from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
+from tests.helpers.entrypoint_drivers import build_completion_app
 from tests.helpers.npu import require_npu
 from tests.helpers.onerec_npu import BEAM_WIDTH as _BEAM_WIDTH
 from tests.helpers.onerec_npu import BEGIN_TOKEN as _BEGIN_TOKEN
@@ -40,6 +42,9 @@ from tests.helpers.onerec_npu import (
 from tests.helpers.onerec_npu import prompt_tokens as _prompt_tokens
 from tests.helpers.paths import REPO_ROOT
 from vllm_gr.user_kv import UserKVRef, history_token_digest
+
+if TYPE_CHECKING:
+    from vllm_gr.sampling_params import BeamSearchParams
 
 require_npu(allow_module_level=True)
 
@@ -84,6 +89,20 @@ def _assert_exact_prefill(prefill: dict[str, Any], label: str) -> None:
     print(f"NPU exact Prefill: {label}; actual=256; bucket=256; replay={replay}", flush=True)
 
 
+def _beam_params(steps: int) -> BeamSearchParams:
+    from vllm_gr.sampling_params import BeamSearchParams
+
+    return BeamSearchParams(
+        beam_width=_BEAM_WIDTH,
+        max_tokens=steps + 2,
+        temperature=0.0,
+        ignore_eos=True,
+        begin_token=_BEGIN_TOKEN,
+        end_token=_END_TOKEN,
+        length_penalty=1.0,
+    )
+
+
 def _run_case(
     llm: Any,
     tokenizer: Any,
@@ -95,8 +114,6 @@ def _run_case(
     user_kv_ref: UserKVRef | None = None,
     reset_cache: bool = True,
 ) -> list[Any]:
-    from vllm_gr.sampling_params import BeamSearchParams
-
     if cache_salts is None:
         request_prompts = [{"prompt_token_ids": prompt} for prompt in prompts]
     else:
@@ -109,22 +126,13 @@ def _run_case(
             for prompt, cache_salt in zip(prompts, cache_salts, strict=True)
         ]
 
-    params = BeamSearchParams(
-        beam_width=_BEAM_WIDTH,
-        max_tokens=steps + 2,
-        temperature=0.0,
-        ignore_eos=True,
-        begin_token=_BEGIN_TOKEN,
-        end_token=_END_TOKEN,
-        length_penalty=1.0,
-    )
     print(
         f"NPU V2 inputs: B={len(prompts)}, N={steps}, W={_BEAM_WIDTH}; "
         f"prompt_lengths={[len(prompt) for prompt in prompts]}; cache_salts={cache_salts}",
         flush=True,
     )
     options = {"user_kv_refs": [user_kv_ref]} if user_kv_ref is not None else {}
-    outputs = llm.beam_search(request_prompts, params, output_mode="full", **options)
+    outputs = llm.beam_search(request_prompts, _beam_params(steps), output_mode="full", **options)
     _assert_public_outputs(tokenizer, prompts, outputs, legal, steps)
     assert not llm.llm_engine.has_unfinished_requests()
     if reset_cache:
@@ -341,6 +349,107 @@ def _onerec_setup(
         "gpu_memory_utilization": 0.5,
     }
     return tokenizer, legal, config, engine_kwargs
+
+
+def _assert_single_prompt_replay(before: dict[str, Any], after: dict[str, Any]) -> None:
+    assert after["full_dispatches"] - before["full_dispatches"] == 2, after
+    assert after["fallbacks"] == before["fallbacks"], after
+
+
+async def _check_npu_online_parity(
+    config: dict[str, Any], engine_kwargs: dict[str, Any], reference: dict[str, Any]
+) -> None:
+    import httpx
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.entrypoints.openai.api_server import build_async_engine_client_from_engine_args
+    from vllm.inputs import tokens_input
+
+    from vllm_gr.config.parser import gr_config_to_mapping, load_gr_config
+    from vllm_gr.plugin import initialize_runtime
+
+    initialize_runtime()
+    args = AsyncEngineArgs(
+        additional_config={"vllm_gr": gr_config_to_mapping(load_gr_config(overrides=config))},
+        **engine_kwargs,
+    )
+    model = engine_kwargs["model"]
+    prompt = reference["prompt"]
+    async with build_async_engine_client_from_engine_args(args) as engine:
+        app, serving = build_completion_app(engine, model)
+        before = (await engine.collective_rpc("get_gr_beam_graph_runtime_stats"))[0]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://onerec-npu"
+        ) as client:
+            response = await client.post(
+                "/v1/completions",
+                json={
+                    "model": model,
+                    "prompt": [prompt],
+                    "use_beam_search": True,
+                    "n": _BEAM_WIDTH,
+                    "max_tokens": 5,
+                    "temperature": 0.0,
+                    "return_token_ids": True,
+                    "vllm_xargs": {"begin_token": _BEGIN_TOKEN, "end_token": _END_TOKEN},
+                },
+            )
+        assert response.status_code == 200, response.text
+        choices = response.json()["choices"]
+        assert [choice["index"] for choice in choices] == list(range(_BEAM_WIDTH))
+        assert [choice["token_ids"] for choice in choices] == reference["tokens"]
+        after = (await engine.collective_rpc("get_gr_beam_graph_runtime_stats"))[0]
+        _assert_single_prompt_replay(before, after)
+
+        # The HTTP response exposes token IDs. Compare scores via the same serving API.
+        assert await engine.reset_prefix_cache()
+        (output,) = [
+            item
+            async for item in serving.beam_search(
+                [tokens_input(prompt)], "onerec-npu-parity", _beam_params(3)
+            )
+        ]
+        assert [list(candidate.token_ids) for candidate in output.outputs] == reference["tokens"]
+        assert [candidate.cumulative_logprob for candidate in output.outputs] == pytest.approx(
+            reference["scores"], abs=1e-4, rel=1e-5
+        )
+        assert not engine.output_processor.has_unfinished_requests()
+
+
+def _run_npu_ready_parity(work_dir: Path, *, online: bool) -> None:
+    from vllm_gr.entrypoints.gr import GRLLM
+
+    tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir)
+    config.update(
+        beam_graph_enabled=True,
+        decode_graph_batch_size=1,
+        npu_decode_execution="xllm",
+        npu_bsnd_capture_specs="",
+        prefill_token_buckets=[128],
+    )
+    engine_kwargs.update(attention_config={"backend": "CUSTOM"}, enforce_eager=False)
+    reference_path = work_dir / "onerec-npu-offline-reference.json"
+    # The SID begin token makes this an exact 128-token Prefill input.
+    prompt = _prompt_tokens(tokenizer, 127)
+    if online:
+        reference = json.loads(reference_path.read_text())
+        assert reference["prompt"] == prompt
+        asyncio.run(_check_npu_online_parity(config, engine_kwargs, reference))
+        return
+
+    with GRLLM(gr=config, **engine_kwargs) as llm:
+        before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+        (output,) = _run_case(llm, tokenizer, [prompt], legal, steps=3)
+        after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+        _assert_single_prompt_replay(before, after)
+    reference_path.write_text(
+        json.dumps(
+            {
+                "prompt": prompt,
+                "tokens": [sequence.tokens[len(prompt) :] for sequence in output.sequences],
+                "scores": [sequence.cum_logprob for sequence in output.sequences],
+            }
+        )
+    )
 
 
 def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
@@ -745,13 +854,21 @@ def _run_user_kv_graph(work_dir: Path) -> None:
         print("User KV B=1 same-shape scores and lifecycle: PASS (abs=1e-4, rel=1e-5)", flush=True)
 
 
-def _run_subprocess(tmp_path: Path, *, mode: str | None = None) -> None:
+def _run_subprocess(
+    tmp_path: Path, *, mode: str | None = None, cache_root: Path | None = None
+) -> None:
     env = dict(os.environ)
     env.update(
         USE_TF="0",
         VLLM_ENABLE_V1_MULTIPROCESSING="1",
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
     )
+    if cache_root is not None:
+        cache_root.mkdir()
+        env.update(
+            VLLM_CACHE_ROOT=str(cache_root / "vllm"),
+            TORCHINDUCTOR_CACHE_DIR=str(cache_root / "inductor"),
+        )
     command = [sys.executable, "-m", "tests.e2e.test_onerec_public_api_npu", str(tmp_path)]
     if mode is not None:
         command.append(mode)
@@ -790,6 +907,15 @@ def test_onerec_npu_graph_shape_switch(tmp_path: Path) -> None:
     _run_subprocess(tmp_path, mode="--graph")
 
 
+@pytest.mark.l2
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(1300)
+def test_onerec_npu_offline_online_parity(tmp_path: Path) -> None:
+    _run_subprocess(tmp_path, mode="--parity-offline", cache_root=tmp_path / "offline-cache")
+    _run_subprocess(tmp_path, mode="--parity-online", cache_root=tmp_path / "online-cache")
+
+
 @pytest.mark.l3
 @pytest.mark.model_test
 @pytest.mark.slow
@@ -801,5 +927,7 @@ def test_onerec_npu_user_kv_graph_b1(tmp_path: Path) -> None:
 if __name__ == "__main__":
     if "--user-kv" in sys.argv[2:]:
         _run_user_kv_graph(Path(sys.argv[1]))
+    elif "--parity-offline" in sys.argv[2:] or "--parity-online" in sys.argv[2:]:
+        _run_npu_ready_parity(Path(sys.argv[1]), online="--parity-online" in sys.argv[2:])
     else:
         _run_npu_e2e(Path(sys.argv[1]), graph="--graph" in sys.argv[2:])

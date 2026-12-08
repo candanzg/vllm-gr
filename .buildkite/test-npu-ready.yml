@@ -62,3 +62,15 @@ steps:
       pytest
       --run-slow --strict-test-levels --durations=10 -sv -m 'l2 and npu_test'
       tests/v1
+
+  - label: "NPU OneRec Offline/Online Parity Test"
+    key: l2-npu-onerec-parity
+    depends_on: upload-npu-ready-pipeline
+    timeout_in_minutes: 25
+    mirror_hardwares: a2b3_npu_1
+    command: >-
+      mkdir -p results &&
+      pytest --run-slow --strict-test-levels -sv -m 'l2 and npu_test'
+      --basetemp=results/onerec-npu-parity
+      tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_offline_online_parity
+    artifact_paths: "results/onerec-npu-parity/*/onerec-npu-offline-reference.json"

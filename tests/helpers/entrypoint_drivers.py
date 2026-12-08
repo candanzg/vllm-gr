@@ -16,6 +16,36 @@ TRIE_ADMISSION_ERROR = "trie_id is outside the loaded constraint table"
 RESULT_WIDTH_ERROR = "result_width must be an integer in [1, 1]"
 
 
+def build_completion_app(engine: Any, model: str) -> tuple[Any, Any]:
+    """Expose the real completion router and its serving object for E2E tests."""
+    from fastapi import FastAPI
+    from vllm.entrypoints.openai.completion.api_router import attach_router
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+    from vllm.entrypoints.openai.models.serving import BaseModelPath, OpenAIServingModels
+    from vllm.renderers.online_renderer import OnlineRenderer
+
+    serving = OpenAIServingCompletion(
+        engine_client=engine,
+        models=OpenAIServingModels(
+            engine_client=engine,
+            base_model_paths=[BaseModelPath(name=model, model_path=model)],
+            lora_modules=None,
+        ),
+        online_renderer=OnlineRenderer(
+            model_config=engine.model_config,
+            renderer=engine.renderer,
+            request_logger=None,
+            chat_template=None,
+            chat_template_content_format="auto",
+        ),
+        request_logger=None,
+    )
+    app = FastAPI()
+    app.state.openai_serving_completion = serving
+    attach_router(app)
+    return app, serving
+
+
 def check_offline(
     model: str,
     config: str,

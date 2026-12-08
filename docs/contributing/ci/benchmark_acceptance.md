@@ -34,7 +34,7 @@ and whether the default baseline was used.
 
 ### Beam latency
 
-Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance.py`
+Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance_gpu.py`
 once on the current checkout. This uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
 1/2/4, ten warmups and twenty measured calls per batch size. Prefix caching
@@ -147,7 +147,7 @@ gate. Reference CV is the average within-run CV.
 
 After reviewing at least three complete measurements for the same hardware
 and workload, use `make_calibrated_baseline()` in
-`tests/e2e/test_beam_v1_performance.py` to generate an accepted calibration.
+`tests/e2e/test_beam_v1_performance_gpu.py` to generate an accepted calibration.
 Legacy schema 1 baselines remain supported with a +3% latency limit.
 All four recorded measurements pass the calibrated comparison. This is
 artifact re-evaluation, not a fresh GPU run or a claim that the original
@@ -159,7 +159,7 @@ OpenOneRec dataset and pinned model:
 
 ```bash
 V1_PERF_OUTPUT_DIR=v1_performance_results \
-  pytest --run-slow -sv tests/e2e/test_beam_v1_performance.py
+  pytest --run-slow -sv tests/e2e/test_beam_v1_performance_gpu.py
 ```
 
 The JSON stores timing samples, statistics, workload fingerprints, source
@@ -231,7 +231,7 @@ data on CUDA.
 
 ```bash
 V1_RECALL_OUTPUT_DIR=v1_recall_results \
-  pytest --run-slow -sv tests/e2e/test_beam_v1_recall.py
+  pytest --run-slow -sv tests/e2e/test_beam_v1_recall_gpu.py
 ```
 
 The pytest case prepares the pinned model and constraints, starts each task

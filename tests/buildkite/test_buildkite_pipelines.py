@@ -17,11 +17,12 @@ def test_buildkite_ready_runs_migrated_benchmarks() -> None:
     jobs = {step["key"]: step for step in ready["steps"] if "key" in step}
     assert "beam-v1-performance" in jobs
     assert "decode-benchmark" in jobs
-    assert "test_beam_v1_performance.py" in jobs["beam-v1-performance"]["command"]
+    assert "test_beam_v1_performance_gpu.py" in jobs["beam-v1-performance"]["command"]
+    assert "test_beam_v1_recall_gpu.py" in jobs["decode-benchmark"]["command"]
     assert "[compare]" not in jobs["beam-v1-performance"]["command"]
     assert "find-beam" not in jobs["beam-v1-performance"]["command"]
     merge = yaml.safe_load((REPO_ROOT / ".buildkite/test-cuda-merge.yml").read_text())
-    assert "tests/e2e/test_beam_v1_performance.py" not in yaml.safe_dump(merge)
+    assert "tests/e2e/test_beam_v1_performance_gpu.py" not in yaml.safe_dump(merge)
 
 
 def test_buildkite_nightly_targets_exist() -> None:

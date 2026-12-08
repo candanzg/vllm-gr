@@ -8,33 +8,15 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vllm_gr.v1.beam.attention_pool import BeamAttentionPool
-
-
-def _make_pool(
-    *,
-    max_batch: int = 1,
-    max_beams: int = 4,
-    num_kv_heads: int = 2,
-    max_decode_steps: int = 3,
-    head_dim: int = 8,
-    device: torch.device = torch.device("cpu"),
-    dtype: torch.dtype = torch.float16,
-) -> BeamAttentionPool:
-    return BeamAttentionPool(
-        max_batch=max_batch,
-        max_beams=max_beams,
-        num_kv_heads=num_kv_heads,
-        max_decode_steps=max_decode_steps,
-        head_dim=head_dim,
-        device=device,
-        dtype=dtype,
-    )
+from tests.helpers.beam_attention_pool import (
+    assert_accelerator_reset_contract,
+    make_pool,
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 def test_allocation_contract(dtype: torch.dtype) -> None:
-    pool = _make_pool(dtype=dtype)
+    pool = make_pool(dtype=dtype)
     expected_shape = (1, 4, 2, 3, 8)
 
     assert pool.dtype == dtype
@@ -55,17 +37,17 @@ def test_pool_rejects_non_activation_dtype(dtype: torch.dtype) -> None:
         ValueError,
         match="dtype must be torch.float16 or torch.bfloat16",
     ):
-        _make_pool(dtype=dtype)
+        make_pool(dtype=dtype)
 
 
 def test_pool_rejects_non_torch_dtype() -> None:
     with pytest.raises(TypeError, match="dtype must be a torch.dtype"):
-        _make_pool(dtype="float16")
+        make_pool(dtype="float16")
 
 
 @pytest.mark.parametrize("max_batch", [1, 2, 4])  # type: ignore[misc]
 def test_pool_shape_reflects_max_batch(max_batch: int) -> None:
-    pool = _make_pool(
+    pool = make_pool(
         max_batch=max_batch, max_beams=4, num_kv_heads=2, max_decode_steps=3, head_dim=8
     )
     expected_shape = (max_batch, 4, 2, 3, 8)
@@ -74,7 +56,7 @@ def test_pool_shape_reflects_max_batch(max_batch: int) -> None:
 
 
 def test_reset_slot_zeros_only_target_slot() -> None:
-    pool = _make_pool(max_batch=2, max_beams=4, num_kv_heads=2, max_decode_steps=3, head_dim=8)
+    pool = make_pool(max_batch=2, max_beams=4, num_kv_heads=2, max_decode_steps=3, head_dim=8)
     pool.unshared_key.fill_(1)
     pool.unshared_value.fill_(2)
 
@@ -93,7 +75,7 @@ def test_reset_slot_zeros_only_target_slot() -> None:
 
 
 def test_reset_slot_preserves_tensor_identity_and_storage() -> None:
-    pool = _make_pool(dtype=torch.bfloat16)
+    pool = make_pool(dtype=torch.bfloat16)
     pool.unshared_key.fill_(1)
     pool.unshared_value.fill_(2)
     key_id = id(pool.unshared_key)
@@ -145,7 +127,7 @@ def test_allocation_shape_matches_parameters(
     head_dim: int,
     dtype: torch.dtype,
 ) -> None:
-    pool = _make_pool(
+    pool = make_pool(
         max_batch=max_batch,
         max_beams=max_beams,
         num_kv_heads=num_kv_heads,
@@ -172,7 +154,7 @@ def test_allocation_shape_matches_parameters(
 
 
 def test_pool_attributes_stored_correctly() -> None:
-    pool = _make_pool(max_batch=2, max_beams=6, num_kv_heads=3, max_decode_steps=5, head_dim=16)
+    pool = make_pool(max_batch=2, max_beams=6, num_kv_heads=3, max_decode_steps=5, head_dim=16)
     assert pool.max_batch == 2
     assert pool.max_beams == 6
     assert pool.num_kv_heads == 3
@@ -181,36 +163,10 @@ def test_pool_attributes_stored_correctly() -> None:
     assert pool.device == torch.device("cpu")
 
 
-def _assert_accelerator_reset_contract(device: torch.device) -> None:
-    pool = _make_pool(device=device)
-    pool.unshared_key.fill_(1)
-    pool.unshared_value.fill_(1)
-    key_ptr = pool.unshared_key.data_ptr()
-    value_ptr = pool.unshared_value.data_ptr()
-
-    pool.reset_slot(0)
-
-    assert torch.count_nonzero(pool.unshared_key[0]).item() == 0
-    assert torch.count_nonzero(pool.unshared_value[0]).item() == 0
-    assert pool.unshared_key.data_ptr() == key_ptr
-    assert pool.unshared_value.data_ptr() == value_ptr
-
-
 @pytest.mark.gpu_test  # type: ignore[misc]
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")  # type: ignore[misc]
 def test_cuda_pool_reset_preserves_addresses() -> None:
-    _assert_accelerator_reset_contract(torch.device("cuda"))
-
-
-def _npu_is_available() -> bool:
-    npu = getattr(torch, "npu", None)
-    return npu is not None and bool(npu.is_available())
-
-
-@pytest.mark.npu_test  # type: ignore[misc]
-@pytest.mark.skipif(not _npu_is_available(), reason="NPU is not available")  # type: ignore[misc]
-def test_npu_pool_reset_preserves_addresses() -> None:
-    _assert_accelerator_reset_contract(torch.device("npu"))
+    assert_accelerator_reset_contract(torch.device("cuda"))
 
 
 pytestmark = pytest.mark.cpu_test

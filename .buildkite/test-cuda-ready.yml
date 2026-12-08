@@ -10,7 +10,7 @@ steps:
     env:
       V1_PERF_OUTPUT_DIR: v1_performance_results
     command: >-
-      pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance.py
+      pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance_gpu.py
     artifact_paths: "v1_performance_results/result_*.json"
 
   - label: "Decode benchmark"
@@ -24,7 +24,7 @@ steps:
       V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
     command: >-
       pytest --run-slow --strict-test-levels -sv
-      tests/e2e/test_beam_v1_recall.py
+      tests/e2e/test_beam_v1_recall_gpu.py
     artifact_paths:
       - "v1_recall_results/**/*.json"
       - "v1_recall_results/**/*.log"

@@ -11,6 +11,7 @@ precision check.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -430,3 +431,148 @@ def test_rec_constrained_topk_npu_nonfinite_legal_candidate(value: float, all_na
         assert torch.isfinite(logprobs).all()
     # The untouched row stays finite in every case.
     assert torch.isfinite(actual_logprobs.cpu()[1]).all()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("step", [0, 1, 2])
+def test_rec_constrained_topk_npu_exact_tie_selects_legal_candidates(step: int) -> None:
+    """Equal logits accept any distinct legal candidates with candidate-set logprobs.
+
+    The fused NPU op normalizes logprobs over the legal candidate set and does
+    not promise the reference's stable table order under an exact tie.
+    """
+    candidate_width = 8
+    cpu_inputs, npu_inputs, top_k = _build_case(
+        step=step,
+        dtype=torch.float16,
+        rows=8,
+        vocab_size=512,
+        candidate_width=candidate_width,
+        top_k=2,
+    )
+    logits = cpu_inputs[0]
+    logits.zero_()
+    npu_inputs[0].zero_()
+
+    (
+        _,
+        sequence_group,
+        first_token_ids,
+        prefix1_offsets,
+        prefix1_values,
+        _,
+        prefix2_value_offsets,
+        prefix2_values,
+        _,
+    ) = cpu_inputs
+
+    def legal_ids(row: int) -> set[int]:
+        if step == 0:
+            return set(first_token_ids.tolist())
+        if step == 1:
+            prev = int(sequence_group[row, 0])
+            start = int(prefix1_offsets[prev])
+            end = int(prefix1_offsets[prev + 1])
+            return set(prefix1_values[start:end].tolist())
+        pair = int(sequence_group[row, 1])
+        start = int(prefix2_value_offsets[pair])
+        end = int(prefix2_value_offsets[pair + 1])
+        return set(prefix2_values[start:end].tolist())
+
+    actual_tokens, actual_logprobs = rec_constrained_topk_npu(
+        *npu_inputs, current_step=step, top_k=top_k
+    )
+    torch.npu.synchronize()
+
+    rows = actual_tokens.shape[0]
+    for row in range(rows):
+        selected = actual_tokens.cpu()[row].tolist()
+        assert len(set(selected)) == top_k
+        assert set(selected) <= legal_ids(row)
+    torch.testing.assert_close(
+        actual_logprobs.cpu(),
+        torch.full_like(actual_logprobs.cpu(), -math.log(candidate_width)),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+@pytest.mark.l2
+def test_rec_constrained_topk_npu_step2_empty_pair_table_returns_padding() -> None:
+    """An absent pair table leaves every step-2 row as padding."""
+    cpu_inputs, _, _ = _build_case(
+        step=2,
+        dtype=torch.float16,
+        rows=2,
+        vocab_size=512,
+        candidate_width=8,
+    )
+    cpu = list(cpu_inputs)
+    cpu[5] = torch.empty(0, dtype=torch.int64)
+    cpu[6] = torch.zeros(1, dtype=torch.int32)
+    cpu[7] = torch.empty(0, dtype=torch.int32)
+    npu_inputs = tuple(tensor.to(DEVICE) for tensor in cpu)
+
+    tokens, logprobs = rec_constrained_topk_npu(
+        *npu_inputs,
+        current_step=2,
+        top_k=4,
+        max_prefix2_degree=0,
+    )
+    torch.npu.synchronize()
+    assert not tokens.cpu().any()
+    assert (logprobs.cpu() == INVALID_LOGIT).all()
+
+
+@pytest.mark.l2
+def test_rec_constrained_topk_npu_step_zero_accepts_empty_prefix_extent() -> None:
+    """Step 0 ignores the prefix columns, including a zero-width extent."""
+    cpu_inputs, _, top_k = _build_case(
+        step=0,
+        dtype=torch.float16,
+        rows=2,
+        vocab_size=512,
+        candidate_width=8,
+        top_k=2,
+    )
+    cpu = list(cpu_inputs)
+    cpu[1] = torch.empty((2, 0), dtype=torch.int32)
+    npu_inputs = tuple(tensor.to(DEVICE) for tensor in cpu)
+
+    expected_tokens, expected_logprobs = rec_constrained_topk_torch(
+        *cpu, current_step=0, top_k=top_k
+    )
+    actual_tokens, actual_logprobs = rec_constrained_topk_npu(
+        *npu_inputs, current_step=0, top_k=top_k
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(
+        actual_tokens.cpu().to(expected_tokens.dtype), expected_tokens, rtol=0, atol=0
+    )
+    torch.testing.assert_close(actual_logprobs.cpu(), expected_logprobs, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.l2
+def test_rec_constrained_topk_npu_step_zero_supports_top_k_256() -> None:
+    """The largest supported top_k runs at the first decode step."""
+    cpu_inputs, npu_inputs, top_k = _build_case(
+        step=0,
+        dtype=torch.float16,
+        rows=4,
+        vocab_size=50432,
+        candidate_width=300,
+        top_k=256,
+    )
+    expected_tokens, expected_logprobs = rec_constrained_topk_torch(
+        *cpu_inputs, current_step=0, top_k=top_k
+    )
+    actual_tokens, actual_logprobs = rec_constrained_topk_npu(
+        *npu_inputs, current_step=0, top_k=top_k
+    )
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(
+        actual_tokens.cpu().to(expected_tokens.dtype), expected_tokens, rtol=0, atol=0
+    )
+    torch.testing.assert_close(actual_logprobs.cpu(), expected_logprobs, rtol=2e-3, atol=2e-3)

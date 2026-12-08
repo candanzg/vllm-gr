@@ -41,6 +41,16 @@ that must skip when its device is unavailable. In `tests/kernels/` and
 and Ascend cases there explicitly. Add `model_test` when weights are
 required. The `slow` and `slow_test` markers require `--run-slow`.
 
+Platform-specific test modules use a filename suffix rather than a platform
+word in the stem: `test_<function>_<platform>.py`, where `<platform>` is
+`_cpu`, `_gpu` or `_npu`. CUDA modules use `_gpu`. A module that contains
+only accelerator cases declares that platform marker at module level (for
+example `pytestmark = pytest.mark.npu_test`); mixed host-and-device modules
+keep `cpu_test` at module level and mark each device case individually.
+Modules that run on both accelerator platforms keep no platform suffix. A
+directory that already carries the platform word, such as `tests/ops/npu/`,
+is exempt from the filename suffix.
+
 ### Host test example
 
 This L1 test checks invalid configuration.

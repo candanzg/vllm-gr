@@ -34,8 +34,9 @@ patches:
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
-  - tests/integration/test_ascend_attention_backend.py
+  - tests/integration/test_attention_backend_npu.py
   - tests/v1/attention/test_attention_backend_custom.py
+  - tests/v1/attention/test_attention_backend_custom_npu.py
   - tests/platforms/test_runtime_wiring.py
   - tests/platforms/test_platform_plugins.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
@@ -255,7 +256,7 @@ patches:
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_restores_mapping_on_native_failure
   - tests/v1/test_compat_npu.py::test_ascend_entry_installs_filter_before_delegating
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   - tests/v1/test_compat_npu.py::test_config_binding_recheck_preserves_unrelated_overrides
   process_roles:
   - main
@@ -274,8 +275,9 @@ patches:
   activation: AscendGRModelRunner.initialize_kv_cache before native KV allocation when Beam execution is enabled;
     exact AscendBeamAttentionImpl layers only
   validator_or_test:
-  - tests/platforms/test_ascend_worker.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/v1/test_kv_layout_npu.py
+  - tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   process_roles:
   - npu_worker
   target: vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache

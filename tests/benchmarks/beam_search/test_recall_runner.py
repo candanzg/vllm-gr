@@ -18,7 +18,7 @@ from tests.benchmarks.beam_search.beam_recall import (
     make_repeated_results,
     set_sid_recall,
 )
-from tests.e2e import test_beam_v1_recall as benchmark
+from tests.e2e import test_beam_v1_recall_gpu as benchmark
 from tests.helpers.result import write_json
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]

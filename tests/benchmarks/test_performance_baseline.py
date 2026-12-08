@@ -20,7 +20,7 @@ from tests.benchmarks.beam_search.test_beam_v1_performance_ab import (
     rewrite_artifact_identity,
     write_pass,
 )
-from tests.e2e.test_beam_v1_performance import (
+from tests.e2e.test_beam_v1_performance_gpu import (
     compare_performance_baseline,
     load_baseline,
     make_baseline,
@@ -271,7 +271,7 @@ def test_json_baseline_missing_file_fails_without_bootstrapping(tmp_path: Path) 
 def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, override: bool
 ) -> None:
-    from tests.e2e import test_beam_v1_performance as benchmark
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
 
     recorded = record(tmp_path / "recorded", PR_SHA, [100] * 3)
     measured = read_measurement(recorded)
@@ -357,7 +357,7 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
 def test_performance_case_cannot_overwrite_accepted_baseline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tests.e2e import test_beam_v1_performance as benchmark
+    from tests.e2e import test_beam_v1_performance_gpu as benchmark
 
     accepted = tmp_path / "result_OneRec-1.7B_beam_v1_performance_1796285350123456789.json"
     accepted.write_text("preserve accepted data", encoding="utf-8")

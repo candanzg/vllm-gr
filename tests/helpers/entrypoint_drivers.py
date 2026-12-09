@@ -21,7 +21,10 @@ def build_completion_app(engine: Any, model: str) -> tuple[Any, Any]:
     from fastapi import FastAPI
     from vllm.entrypoints.openai.completion.api_router import attach_router
     from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
-    from vllm.entrypoints.openai.models.serving import BaseModelPath, OpenAIServingModels
+    from vllm.entrypoints.openai.models.serving import (
+        BaseModelPath,
+        OpenAIServingModels,
+    )
     from vllm.renderers.online_renderer import OnlineRenderer
 
     serving = OpenAIServingCompletion(

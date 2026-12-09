@@ -1052,148 +1052,153 @@ async def _run_online_completion_batch(work_dir: Path, *, parity_only: bool = Fa
                 _check_runner_graph_events(
                     (await engine.collective_rpc("onerec_scheduler_events"))[0]
                 )
-                return
-
-            # The native rejection path must leave the engine usable.
-            before = len((await engine.collective_rpc("onerec_scheduler_events"))[0])
-            invalid = await client.post(
-                "/v1/completions", json={**body, "prompt": prompts[:2], "stream": True}
-            )
-            assert invalid.status_code == 400, invalid.text
-            assert not await stages_since(before)
-            await check_released()
-
-            references = []
-            for prompt in prompts[:2]:
-                assert await engine.reset_prefix_cache()
-                response = await client.post("/v1/completions", json={**body, "prompt": prompt})
-                references.append(check_response(response, [prompt]))
-            assert await engine.reset_prefix_cache()
-            await engine.pause_generation(mode="keep", clear_cache=False)
-            before = len((await engine.collective_rpc("onerec_scheduler_events"))[0])
-            pending = [
-                asyncio.create_task(
-                    client.post(
-                        "/v1/completions",
-                        json={**body, "prompt": p, "request_id": f"concurrent-{i}"},
-                    )
-                )
-                for i, p in enumerate(prompts[:2])
-            ]
-            try:
-                async with asyncio.timeout(30):
-                    while len(engine.output_processor.request_states) != 2:
-                        assert not any(task.done() for task in pending)
-                        await asyncio.sleep(0.001)
-                    sessions = list(engine.output_processor.request_states)
-                    for session in sessions:
-                        while await engine.engine_core.call_utility_async(
-                            "is_gr_session_retired", session
-                        ):
-                            await asyncio.sleep(0.001)
-            finally:
-                await engine.resume_generation()
-                responses = await asyncio.gather(*pending)
-            for i, response in enumerate(responses):
-                data = check_response(response, [prompts[i]])
-                assert data["id"] == f"cmpl-concurrent-{i}"
-                assert [c["token_ids"] for c in data["choices"]] == [
-                    c["token_ids"] for c in references[i]["choices"]
-                ]
-            stages = await stages_since(before)
-            assert {e["session_id"] for e in stages} == set(sessions)
-            assert [e["size"] for e in stages if e["stage"] == 0] == [1, 1]
-            await check_released()
-
-            # Close the TCP connection only after confirmed engine admission
-            # (and, for the active case, an actual Worker dispatch).
-            for waiting in (True, False):
-                assert await engine.reset_prefix_cache()
-                if waiting:
-                    await engine.pause_generation(mode="keep", clear_cache=False)
+            else:
+                # The native rejection path must leave the engine usable.
                 before = len((await engine.collective_rpc("onerec_scheduler_events"))[0])
-                payload = json.dumps({**body, "prompt": prompts[: sizes[1]]}).encode()
-                reader, writer = await asyncio.open_connection(
-                    client.base_url.host, client.base_url.port
+                invalid = await client.post(
+                    "/v1/completions", json={**body, "prompt": prompts[:2], "stream": True}
                 )
-                received = asyncio.create_task(reader.read(1))
-                try:
-                    writer.write(
-                        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
-                        b"Content-Type: application/json\r\nConnection: close\r\n"
-                        + f"Content-Length: {len(payload)}\r\n\r\n".encode()
-                        + payload
-                    )
-                    await writer.drain()
-                    async with asyncio.timeout(30):
-                        while not engine.output_processor.request_states:
-                            assert not received.done(), "request completed before admission probe"
-                            await asyncio.sleep(0.001)
-                        (session,) = engine.output_processor.request_states
-                        while await engine.engine_core.call_utility_async(
-                            "is_gr_session_retired", session
-                        ):
-                            assert not received.done()
-                            await asyncio.sleep(0.001)
-                        if waiting:
-                            assert not await stages_since(before)
-                        else:
-                            while not await stages_since(before):
-                                assert not received.done(), "missed active cancellation"
-                                await asyncio.sleep(0.001)
-                        assert session in engine.output_processor.request_states
-                        assert not received.done(), "disconnect must precede the response"
-                        writer.close()
-                        await writer.wait_closed()
-                        while engine.output_processor.has_unfinished_requests() or not (
-                            await engine.engine_core.call_utility_async(
-                                "is_gr_session_retired", session
-                            )
-                        ):
-                            await asyncio.sleep(0.001)
-                    await check_released()
-                    cancellations.append(
-                        dict(
-                            waiting=waiting,
-                            session_id=session,
-                            disconnected_before_response=True,
-                            stages=await stages_since(before),
-                            core_retired=True,
-                            frontend_empty=True,
-                            worker_released=True,
+                assert invalid.status_code == 400, invalid.text
+                assert not await stages_since(before)
+                await check_released()
+
+                references = []
+                for prompt in prompts[:2]:
+                    assert await engine.reset_prefix_cache()
+                    response = await client.post("/v1/completions", json={**body, "prompt": prompt})
+                    references.append(check_response(response, [prompt]))
+                assert await engine.reset_prefix_cache()
+                await engine.pause_generation(mode="keep", clear_cache=False)
+                before = len((await engine.collective_rpc("onerec_scheduler_events"))[0])
+                pending = [
+                    asyncio.create_task(
+                        client.post(
+                            "/v1/completions",
+                            json={**body, "prompt": p, "request_id": f"concurrent-{i}"},
                         )
                     )
+                    for i, p in enumerate(prompts[:2])
+                ]
+                try:
+                    async with asyncio.timeout(30):
+                        while len(engine.output_processor.request_states) != 2:
+                            assert not any(task.done() for task in pending)
+                            await asyncio.sleep(0.001)
+                        sessions = list(engine.output_processor.request_states)
+                        for session in sessions:
+                            while await engine.engine_core.call_utility_async(
+                                "is_gr_session_retired", session
+                            ):
+                                await asyncio.sleep(0.001)
                 finally:
-                    writer.close()
-                    await writer.wait_closed()
-                    received.cancel()
-                    await asyncio.gather(received, return_exceptions=True)
-                    if waiting:
-                        await engine.resume_generation()
-                response = await client.post(
-                    "/v1/completions", json={**body, "prompt": prompts[: sizes[1]]}
-                )
-                check_response(response, prompts[: sizes[1]])
+                    await engine.resume_generation()
+                    responses = await asyncio.gather(*pending)
+                for i, response in enumerate(responses):
+                    data = check_response(response, [prompts[i]])
+                    assert data["id"] == f"cmpl-concurrent-{i}"
+                    assert [c["token_ids"] for c in data["choices"]] == [
+                        c["token_ids"] for c in references[i]["choices"]
+                    ]
+                stages = await stages_since(before)
+                assert {e["session_id"] for e in stages} == set(sessions)
+                assert [e["size"] for e in stages if e["stage"] == 0] == [1, 1]
                 await check_released()
-            (work_dir / "completion-http-lifecycle.json").write_text(
-                json.dumps(
-                    dict(
-                        transport="loopback TCP",
-                        concurrent_sessions=sessions,
-                        invalid_status=invalid.status_code,
-                        cancellations=cancellations,
-                        recoveries=2,
-                    ),
-                    indent=2,
+
+                # Close the TCP connection only after confirmed engine admission
+                # (and, for the active case, an actual Worker dispatch).
+                for waiting in (True, False):
+                    assert await engine.reset_prefix_cache()
+                    if waiting:
+                        await engine.pause_generation(mode="keep", clear_cache=False)
+                    before = len((await engine.collective_rpc("onerec_scheduler_events"))[0])
+                    payload = json.dumps({**body, "prompt": prompts[: sizes[1]]}).encode()
+                    reader, writer = await asyncio.open_connection(
+                        client.base_url.host, client.base_url.port
+                    )
+                    received = asyncio.create_task(reader.read(1))
+                    try:
+                        writer.write(
+                            b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                            b"Content-Type: application/json\r\nConnection: close\r\n"
+                            + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                            + payload
+                        )
+                        await writer.drain()
+                        async with asyncio.timeout(30):
+                            while not engine.output_processor.request_states:
+                                assert not received.done(), (
+                                    "request completed before admission probe"
+                                )
+                                await asyncio.sleep(0.001)
+                            (session,) = engine.output_processor.request_states
+                            while await engine.engine_core.call_utility_async(
+                                "is_gr_session_retired", session
+                            ):
+                                assert not received.done()
+                                await asyncio.sleep(0.001)
+                            if waiting:
+                                assert not await stages_since(before)
+                            else:
+                                while not await stages_since(before):
+                                    assert not received.done(), "missed active cancellation"
+                                    await asyncio.sleep(0.001)
+                            assert session in engine.output_processor.request_states
+                            assert not received.done(), "disconnect must precede the response"
+                            writer.close()
+                            await writer.wait_closed()
+                            while engine.output_processor.has_unfinished_requests() or not (
+                                await engine.engine_core.call_utility_async(
+                                    "is_gr_session_retired", session
+                                )
+                            ):
+                                await asyncio.sleep(0.001)
+                        await check_released()
+                        cancellations.append(
+                            dict(
+                                waiting=waiting,
+                                session_id=session,
+                                disconnected_before_response=True,
+                                stages=await stages_since(before),
+                                core_retired=True,
+                                frontend_empty=True,
+                                worker_released=True,
+                            )
+                        )
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                        received.cancel()
+                        await asyncio.gather(received, return_exceptions=True)
+                        if waiting:
+                            await engine.resume_generation()
+                    response = await client.post(
+                        "/v1/completions", json={**body, "prompt": prompts[: sizes[1]]}
+                    )
+                    check_response(response, prompts[: sizes[1]])
+                    await check_released()
+                (work_dir / "completion-http-lifecycle.json").write_text(
+                    json.dumps(
+                        dict(
+                            transport="loopback TCP",
+                            concurrent_sessions=sessions,
+                            invalid_status=invalid.status_code,
+                            cancellations=cancellations,
+                            recoveries=2,
+                        ),
+                        indent=2,
+                    )
                 )
-            )
-            _check_runner_graph_events((await engine.collective_rpc("onerec_scheduler_events"))[0])
-            (work_dir / "completion-events.json").write_text(
-                json.dumps((await engine.collective_rpc("onerec_scheduler_events"))[0], indent=2)
-            )
-            (work_dir / "completion-online-graphs.json").write_text(
-                json.dumps(await engine.collective_rpc("onerec_scheduler_graphs"), indent=2)
-            )
+                _check_runner_graph_events(
+                    (await engine.collective_rpc("onerec_scheduler_events"))[0]
+                )
+                (work_dir / "completion-events.json").write_text(
+                    json.dumps(
+                        (await engine.collective_rpc("onerec_scheduler_events"))[0], indent=2
+                    )
+                )
+                (work_dir / "completion-online-graphs.json").write_text(
+                    json.dumps(await engine.collective_rpc("onerec_scheduler_graphs"), indent=2)
+                )
         _MEASUREMENTS["phases"]["request_seconds"] = time.monotonic() - request_started
         _MEASUREMENTS["events"] = (await engine.collective_rpc("onerec_scheduler_events"))[0]
         _persist_measurements()
@@ -1208,7 +1213,6 @@ def _run_completion_pair(
     *,
     batch_sizes: tuple[int, ...] | None,
     unconstrained: bool,
-    runner: str,
     cold_compile: bool = False,
 ) -> None:
     import torch
@@ -1276,16 +1280,13 @@ def _run_completion_pair(
 @pytest.mark.timeout(1200)
 def test_onerec_v2_cold_compile_parity(tmp_path: Path) -> None:
     """Compare exact tokens, scores and order for one constrained prompt."""
-    _run_completion_pair(
-        tmp_path, batch_sizes=None, unconstrained=False, runner="v2", cold_compile=True
-    )
+    _run_completion_pair(tmp_path, batch_sizes=None, unconstrained=False, cold_compile=True)
 
 
 @pytest.mark.l3
 @pytest.mark.slow
 @pytest.mark.model_test
 @pytest.mark.timeout(1200)
-@pytest.mark.parametrize("runner", ["v1", "v2"])
 @pytest.mark.parametrize(
     ("batch_sizes", "unconstrained"),
     [(None, False), ((1, 3, 7), False), (None, True)],
@@ -1295,11 +1296,8 @@ def test_onerec_completion_batch_online(
     tmp_path: Path,
     batch_sizes: tuple[int, ...] | None,
     unconstrained: bool,
-    runner: str,
 ) -> None:
-    _run_completion_pair(
-        tmp_path, batch_sizes=batch_sizes, unconstrained=unconstrained, runner=runner
-    )
+    _run_completion_pair(tmp_path, batch_sizes=batch_sizes, unconstrained=unconstrained)
 
 
 @pytest.mark.l3

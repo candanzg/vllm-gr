@@ -275,7 +275,6 @@ patches:
   activation: AscendGRModelRunner.initialize_kv_cache before native KV allocation when Beam execution is enabled;
     exact AscendBeamAttentionImpl layers only
   validator_or_test:
-  - tests/v1/test_kv_layout_npu.py
   - tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
   - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   process_roles:

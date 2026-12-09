@@ -208,6 +208,63 @@ def _build_case(
     return cpu_inputs, npu_inputs, top_k
 
 
+def _legal_set_expectation(
+    logits: torch.Tensor,
+    first_token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build step-0 logits and their legal-set expectation.
+
+    The fused operator normalizes logprobs over the legal candidate set. Every
+    legal candidate gets comparable mass and an illegal token scores highest,
+    so full-vocabulary normalization and normalization over only the returned
+    ``top_k`` tokens both differ by more than the tolerances below.
+    """
+    rows = logits.shape[0]
+    legal = first_token_ids.to(torch.long)
+    ranks = (torch.arange(legal.numel() - 1, -1, -1, dtype=torch.float32) * 1e-3).to(logits.dtype)
+    logits = torch.full_like(logits, -20.0)
+    logits[:, legal] = ranks
+    logits[:, -1] = 30.0  # An illegal token that must never be selected.
+
+    candidate_logits = logits.float().gather(1, legal.unsqueeze(0).expand(rows, -1))
+    temps = temperatures.expand(rows) if temperatures.numel() == 1 else temperatures
+    divisors = torch.where(temps == 0, torch.ones_like(temps), temps)
+    scaled = candidate_logits / divisors[:, None]
+    _, top_positions = torch.topk(scaled, top_k, dim=1)
+    expected_tokens = legal.unsqueeze(0).expand(rows, -1).gather(1, top_positions)
+    expected_logprobs = torch.log_softmax(scaled, dim=1).gather(1, top_positions)
+    return logits, expected_tokens, expected_logprobs
+
+
+def _assert_legal_set_result(
+    actual_tokens: torch.Tensor,
+    actual_logprobs: torch.Tensor,
+    expected_tokens: torch.Tensor,
+    expected_logprobs: torch.Tensor,
+) -> None:
+    rows, top_k = expected_tokens.shape
+    assert actual_tokens.shape == (rows, top_k)
+    assert actual_logprobs.shape == (rows, top_k)
+    tokens = actual_tokens.cpu()
+    logprobs = actual_logprobs.cpu().float()
+    for row in range(rows):
+        selected = tokens[row].tolist()
+        expected = expected_tokens[row].tolist()
+        assert len(set(selected)) == top_k
+        # ``_legal_set_expectation`` gives every legal candidate a strictly
+        # distinct logit, so the top-k order is as deterministic as the other
+        # non-tie cases and is compared positionally.
+        assert selected == expected
+        torch.testing.assert_close(
+            logprobs[row],
+            expected_logprobs[row].float(),
+            rtol=2e-3,
+            atol=2e-3,
+        )
+
+
 @pytest.mark.parametrize("step", [0, 1, 2])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("per_row_temperature", [False, True])
@@ -479,12 +536,20 @@ def test_rec_constrained_topk_npu_exact_tie_selects_legal_candidates(step: int) 
         end = int(prefix2_value_offsets[pair + 1])
         return set(prefix2_values[start:end].tolist())
 
+    max_prefix1_degree = int(torch.diff(prefix1_offsets).max()) if step >= 1 else 0
+    max_prefix2_degree = int(torch.diff(prefix2_value_offsets).max()) if step == 2 else 0
     actual_tokens, actual_logprobs = rec_constrained_topk_npu(
-        *npu_inputs, current_step=step, top_k=top_k
+        *npu_inputs,
+        current_step=step,
+        top_k=top_k,
+        max_prefix1_degree=max_prefix1_degree,
+        max_prefix2_degree=max_prefix2_degree,
     )
     torch.npu.synchronize()
 
-    rows = actual_tokens.shape[0]
+    rows = logits.shape[0]
+    assert actual_tokens.shape == (rows, top_k)
+    assert actual_logprobs.shape == (rows, top_k)
     for row in range(rows):
         selected = actual_tokens.cpu()[row].tolist()
         assert len(set(selected)) == top_k
@@ -520,13 +585,15 @@ def test_rec_constrained_topk_npu_step2_empty_pair_table_returns_padding() -> No
         max_prefix2_degree=0,
     )
     torch.npu.synchronize()
+    assert tokens.shape == (2, 4)
+    assert logprobs.shape == (2, 4)
     assert not tokens.cpu().any()
     assert (logprobs.cpu() == INVALID_LOGIT).all()
 
 
 @pytest.mark.l2
 def test_rec_constrained_topk_npu_step_zero_accepts_empty_prefix_extent() -> None:
-    """Step 0 ignores the prefix columns, including a zero-width extent."""
+    """Step 0 ignores the prefix columns and normalizes over the legal set."""
     cpu_inputs, _, top_k = _build_case(
         step=0,
         dtype=torch.float16,
@@ -537,26 +604,23 @@ def test_rec_constrained_topk_npu_step_zero_accepts_empty_prefix_extent() -> Non
     )
     cpu = list(cpu_inputs)
     cpu[1] = torch.empty((2, 0), dtype=torch.int32)
+    cpu[0], expected_tokens, expected_logprobs = _legal_set_expectation(
+        cpu[0], cpu[2], cpu[8], top_k
+    )
     npu_inputs = tuple(tensor.to(DEVICE) for tensor in cpu)
 
-    expected_tokens, expected_logprobs = rec_constrained_topk_torch(
-        *cpu, current_step=0, top_k=top_k
-    )
     actual_tokens, actual_logprobs = rec_constrained_topk_npu(
         *npu_inputs, current_step=0, top_k=top_k
     )
     torch.npu.synchronize()
 
-    torch.testing.assert_close(
-        actual_tokens.cpu().to(expected_tokens.dtype), expected_tokens, rtol=0, atol=0
-    )
-    torch.testing.assert_close(actual_logprobs.cpu(), expected_logprobs, rtol=2e-3, atol=2e-3)
+    _assert_legal_set_result(actual_tokens, actual_logprobs, expected_tokens, expected_logprobs)
 
 
 @pytest.mark.l2
 def test_rec_constrained_topk_npu_step_zero_supports_top_k_256() -> None:
-    """The largest supported top_k runs at the first decode step."""
-    cpu_inputs, npu_inputs, top_k = _build_case(
+    """The largest supported top_k normalizes over the full legal set."""
+    cpu_inputs, _, top_k = _build_case(
         step=0,
         dtype=torch.float16,
         rows=4,
@@ -564,15 +628,15 @@ def test_rec_constrained_topk_npu_step_zero_supports_top_k_256() -> None:
         candidate_width=300,
         top_k=256,
     )
-    expected_tokens, expected_logprobs = rec_constrained_topk_torch(
-        *cpu_inputs, current_step=0, top_k=top_k
+    cpu = list(cpu_inputs)
+    cpu[0], expected_tokens, expected_logprobs = _legal_set_expectation(
+        cpu[0], cpu[2], cpu[8], top_k
     )
+    npu_inputs = tuple(tensor.to(DEVICE) for tensor in cpu)
+
     actual_tokens, actual_logprobs = rec_constrained_topk_npu(
         *npu_inputs, current_step=0, top_k=top_k
     )
     torch.npu.synchronize()
 
-    torch.testing.assert_close(
-        actual_tokens.cpu().to(expected_tokens.dtype), expected_tokens, rtol=0, atol=0
-    )
-    torch.testing.assert_close(actual_logprobs.cpu(), expected_logprobs, rtol=2e-3, atol=2e-3)
+    _assert_legal_set_result(actual_tokens, actual_logprobs, expected_tokens, expected_logprobs)

@@ -154,9 +154,10 @@ on CUDA and the vendor ModelRunner V2 on Ascend with vLLM-Ascend 0.34.0rc1.
 Remove the legacy `VLLM_USE_V2_MODEL_RUNNER` override from launch scripts.
 
 CUDA Beam defaults `compilation_config.inductor_compile_config.dynamic_scale_rblock`
-to `false` with the Inductor backend on both runners. This keeps the reduction
-order stable across independent compiles. An explicit native setting takes
-precedence. Compile a fresh AOT artifact after changing the setting.
+to `false` when the compilation backend is Inductor. This keeps the reduction
+order stable across independently compiled Beam engines. An explicit native
+setting takes precedence. Compile a fresh AOT artifact after changing the
+setting.
 
 ## Beam settings
 

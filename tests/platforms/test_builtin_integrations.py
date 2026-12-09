@@ -111,6 +111,83 @@ def test_cuda_prefill_cache_allocation(
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
+    ("mode", "backend", "beam_max_width", "attention", "preset", "expected"),
+    [
+        pytest.param(
+            CompilationMode.VLLM_COMPILE, "inductor", 128, "CUSTOM", {}, False, id="vllm-compile"
+        ),
+        pytest.param(
+            CompilationMode.STOCK_TORCH_COMPILE,
+            "inductor",
+            128,
+            "CUSTOM",
+            {},
+            False,
+            id="stock-compile",
+        ),
+        pytest.param(
+            CompilationMode.VLLM_COMPILE,
+            "inductor",
+            128,
+            "CUSTOM",
+            {"dynamic_scale_rblock": True},
+            True,
+            id="explicit-native-wins",
+        ),
+        pytest.param(
+            CompilationMode.VLLM_COMPILE, "inductor", None, "CUSTOM", {}, None, id="no-beam-width"
+        ),
+        pytest.param(
+            CompilationMode.VLLM_COMPILE, "eager", 128, "CUSTOM", {}, None, id="non-inductor"
+        ),
+        pytest.param(
+            CompilationMode.NONE, "inductor", 128, "CUSTOM", {}, None, id="no-compilation"
+        ),
+    ],
+)
+def test_cuda_beam_compile_reduction_order(
+    mode: CompilationMode,
+    backend: str,
+    beam_max_width: int | None,
+    attention: str,
+    preset: dict[str, bool],
+    expected: bool | None,
+) -> None:
+    """Pin the Inductor reduction order only when Beam compilation will run.
+
+    Inductor consumes ``inductor_compile_config`` for every compiling mode, so
+    ``CompilationMode.NONE`` leaves it untouched; an explicit native value wins
+    over the GR default and non-Inductor backends stay untouched.
+    """
+    config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=True),
+        compilation_config=SimpleNamespace(
+            mode=mode,
+            cudagraph_mode=CUDAGraphMode.NONE,
+            backend=backend,
+            inductor_compile_config=dict(preset),
+        ),
+        model_config=SimpleNamespace(enforce_eager=True, dtype=torch.float16),
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_active_seqs=None),
+    )
+    GRConfig(
+        beam_max_width=beam_max_width,
+        attention_backend=GRAttentionBackend(attention),
+        deployment=DeploymentOptions(beam_batch_sizes=(4,), prefill_graph_enabled=True),
+    ).write_to_vllm_config(config)
+
+    cuda.check_and_update_gr_config(config)
+
+    compile_config = config.compilation_config.inductor_compile_config
+    if expected is None:
+        assert "dynamic_scale_rblock" not in compile_config
+    else:
+        assert compile_config["dynamic_scale_rblock"] is expected
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("model_type", "dtype", "table", "quantization", "mode", "eligible"),
     [
         ("qwen3", torch.bfloat16, True, None, CompilationMode.VLLM_COMPILE, True),

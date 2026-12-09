@@ -361,7 +361,9 @@ async def _check_npu_online_parity(
 ) -> None:
     import httpx
     from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.entrypoints.openai.api_server import build_async_engine_client_from_engine_args
+    from vllm.entrypoints.openai.api_server import (
+        build_async_engine_client_from_engine_args,
+    )
     from vllm.inputs import tokens_input
 
     from vllm_gr.config.parser import gr_config_to_mapping, load_gr_config
@@ -402,12 +404,15 @@ async def _check_npu_online_parity(
 
         # The HTTP response exposes token IDs. Compare scores via the same serving API.
         assert await engine.reset_prefix_cache()
+        before = (await engine.collective_rpc("get_gr_beam_graph_runtime_stats"))[0]
         (output,) = [
             item
             async for item in serving.beam_search(
                 [tokens_input(prompt)], "onerec-npu-parity", _beam_params(3)
             )
         ]
+        after = (await engine.collective_rpc("get_gr_beam_graph_runtime_stats"))[0]
+        _assert_single_prompt_replay(before, after)
         assert [list(candidate.token_ids) for candidate in output.outputs] == reference["tokens"]
         assert [candidate.cumulative_logprob for candidate in output.outputs] == pytest.approx(
             reference["scores"], abs=1e-4, rel=1e-5
@@ -418,7 +423,7 @@ async def _check_npu_online_parity(
 def _run_npu_ready_parity(work_dir: Path, *, online: bool) -> None:
     from vllm_gr.entrypoints.gr import GRLLM
 
-    tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir)
+    tokenizer, legal, config, engine_kwargs = _onerec_setup(work_dir, graph=True)
     config.update(
         beam_graph_enabled=True,
         decode_graph_batch_size=1,

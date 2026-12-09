@@ -58,7 +58,7 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
         elif gr.constraint_config.mode is ConstraintMode.NONE:
             # Persistent tiling changes the Q/K RMSNorm reduction order.
             compilation.inductor_compile_config.setdefault("triton.persistent_reductions", False)
-    if compilation.backend == "inductor":
+    if compilation.mode is not CompilationMode.NONE and compilation.backend == "inductor":
         # Keep the reduction order stable across independently compiled Beam engines.
         compilation.inductor_compile_config.setdefault("dynamic_scale_rblock", False)
     if (

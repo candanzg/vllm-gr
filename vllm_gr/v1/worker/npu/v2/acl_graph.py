@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from vllm.forward_context import BatchDescriptor
@@ -16,6 +17,7 @@ from vllm_gr.v1.attention.backends.ascend_v2 import (
     BeamDecodeMetadata,
 )
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.v1.worker.tensor_binding import graph_tensor_binding
 
 from .beam_state import PackedSuffixKV
 
@@ -65,6 +67,7 @@ class PrefillGraph:
     workspaces: dict = field(default_factory=dict)
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
+    _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     def fia(self, kwargs, output):
         """Bind FIA to a fixed workspace; record only host-varying TND tasks."""
@@ -119,6 +122,7 @@ class PrefillGraph:
             }
             retained["out"] = [weak(output), weak(lse)]
             self.tasks.append((handle, retained))
+            self._last_update_signature = None
         else:
             operation(**args)
 
@@ -126,6 +130,13 @@ class PrefillGraph:
         import torch_npu
 
         serving = torch.npu.current_stream()
+        signature = (serving, tuple(q_ends), tuple(kv_lens), graph_tensor_binding(block_table))
+        # Replay refreshes the bound block-table storage even when the FIA
+        # geometry stays the same. Capturing another task invalidates the key.
+        if signature == self._last_update_signature:
+            return
+
+        self._last_update_signature = None
         with torch.npu.stream(stream):
             stream.wait_stream(serving)
             for handle, args in self.tasks:
@@ -139,6 +150,7 @@ class PrefillGraph:
                 torch_npu.npu_fused_infer_attention_score_v2.out(**runtime)
                 torch.npu.graph_task_update_end(stream)
         serving.wait_stream(stream)
+        self._last_update_signature = signature
 
 
 @dataclass

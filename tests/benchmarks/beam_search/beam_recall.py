@@ -58,6 +58,7 @@ def make_repeated_results(
                 "prompt_workload_digest": "sha256:" + "b" * 64,
                 "interactive_tailcut_count": 0,
                 "model_revision": "test-revision",
+                "commit": "test-commit",
                 "engine_config": {
                     "max_model_len": 8192,
                     "max_num_batched_tokens": 10000,

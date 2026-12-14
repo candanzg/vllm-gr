@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import statistics
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -39,6 +40,21 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Iterator, cast
 from unittest import mock
+
+# Direct script invocation has the script directory on sys.path, not the checkout.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from benchmarks.beam_search.runtime_checks_npu import runner_identity as runner_identity
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_graph_execution as verify_graph_execution,
+)
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_npu_runner as verify_npu_runner,
+)
+from benchmarks.beam_search.runtime_checks_npu import (
+    verify_npu_workers as verify_npu_workers,
+)
 
 # Mirrors MAX_CONSTRAINT_CANDIDATE_WIDTH / CONSTRAINT_TABLE_MAX_DECODE_STEPS
 # in vllm_gr.config.models (the constrained NPU operator limits).
@@ -168,29 +184,6 @@ def build_beam_schedule(
         "final_width": final_width,
         "candidate_width": candidate_width,
     }
-
-
-def runner_identity(worker: Any) -> dict[str, Any]:
-    """Read the actual worker class and device before timing; never infer from env."""
-    worker = getattr(worker, "worker", worker)
-    cls = type(worker.model_runner)
-    return {
-        "runner": f"{cls.__module__}.{cls.__name__}",
-        "native_v2": any(
-            base.__module__.startswith("vllm_ascend.worker.v2.") for base in cls.__mro__
-        ),
-        "device": str(getattr(worker, "device", "")),
-    }
-
-
-def verify_npu_runner(llm: Any) -> list[str]:
-    """Fail loudly when the engine did not land on an NPU worker."""
-    infos = llm.collective_rpc(runner_identity)
-    if not infos or any("npu" not in str(info.get("device", "")).lower() for info in infos):
-        raise RuntimeError(f"NPU benchmark requires an NPU worker, actual workers: {infos}")
-    if any(not info.get("native_v2") for info in infos):
-        raise RuntimeError(f"NPU benchmark requires the supported Ascend ModelRunner V2: {infos}")
-    return [str(info["runner"]) for info in infos]
 
 
 def load_triples(path: Path) -> list[list[str]]:
@@ -947,50 +940,6 @@ def read_graph_execution(llm: Any, *, required: bool) -> list[dict[str, Any]]:
         if required:
             raise RuntimeError("cannot verify NPU graph execution") from exc
         return [{"unavailable": f"{type(exc).__name__}: {exc}"}]
-
-
-def verify_graph_execution(
-    before: list[dict[str, Any]],
-    after: list[dict[str, Any]],
-    batch_size: int,
-    schedule: dict[str, Any],
-    beam_width: int,
-    *,
-    measured_calls: int,
-) -> list[dict[str, int]]:
-    """Require every measured Decode step to replay on every worker."""
-    widths = schedule["dynamic_beam_widths"] or [beam_width] * schedule["generated_steps"]
-    expected_shapes = {(batch_size, width) for width in widths[:-1]}
-    expected_replays = measured_calls * (len(widths) - 1)
-    if (
-        not isinstance(before, list)
-        or not isinstance(after, list)
-        or not before
-        or len(before) != len(after)
-    ):
-        raise RuntimeError("NPU Beam graph capture/replay requires matching worker reports")
-    measured = []
-    for rank, (baseline, stats) in enumerate(zip(before, after, strict=True)):
-        for report in (baseline, stats):
-            if not isinstance(report, dict) or not all(
-                isinstance(report.get(key), int) for key in ("full_dispatches", "fallbacks")
-            ):
-                raise RuntimeError(
-                    f"NPU Beam graph capture/replay counters missing on worker {rank}"
-                )
-        captured = {tuple(shape) for shape in stats.get("captured_shapes", ())}
-        replays = stats["full_dispatches"] - baseline["full_dispatches"]
-        fallbacks = stats["fallbacks"] - baseline["fallbacks"]
-        if not expected_shapes.issubset(captured) or replays != expected_replays or fallbacks != 0:
-            raise RuntimeError(
-                f"NPU Beam graph capture/replay failed on worker {rank}: "
-                f"measured {replays}/{expected_replays} Decode replays, {fallbacks} fallbacks, "
-                f"missing shapes {sorted(expected_shapes - captured)}"
-            )
-        measured.append(
-            {"full_dispatches": replays, "expected": expected_replays, "fallbacks": fallbacks}
-        )
-    return measured
 
 
 def summarize_diagnostic_samples(

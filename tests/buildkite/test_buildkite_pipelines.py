@@ -18,7 +18,7 @@ def test_buildkite_ready_runs_migrated_benchmarks() -> None:
     assert "beam-v1-performance" in jobs
     assert "decode-benchmark" in jobs
     assert "test_beam_v1_performance_gpu.py" in jobs["beam-v1-performance"]["command"]
-    assert "test_beam_v1_recall_gpu.py" in jobs["decode-benchmark"]["command"]
+    assert "test_beam_search_recall_gpu.py" in jobs["decode-benchmark"]["command"]
     assert "[compare]" not in jobs["beam-v1-performance"]["command"]
     assert "find-beam" not in jobs["beam-v1-performance"]["command"]
     merge = yaml.safe_load((REPO_ROOT / ".buildkite/test-cuda-merge.yml").read_text())
@@ -36,3 +36,22 @@ def test_buildkite_nightly_targets_exist() -> None:
                     if arg.startswith("tests/"):
                         target = arg.split("::", 1)[0]
                         assert (REPO_ROOT / target).exists(), f"{job['key']}: {target}"
+
+
+def test_buildkite_npu_decode_benchmark() -> None:
+    ready = yaml.safe_load((REPO_ROOT / ".buildkite/test-npu-ready.yml").read_text())
+    (job,) = [step for step in ready["steps"] if step.get("key") == "npu-decode-benchmark"]
+    assert job["depends_on"] == "upload-npu-ready-pipeline"
+    assert job["mirror_hardwares"] == "a2b3_npu_1"
+    assert job["timeout_in_minutes"] == 360
+    args = shlex.split(job["command"])
+    assert args[args.index("-m", args.index("pytest")) + 1] == "l4 and npu_test"
+    assert "--run-slow" in args and "--strict-test-levels" in args
+    assert args[-1] == "tests/e2e/test_beam_search_recall_npu.py"
+    assert (REPO_ROOT / args[-1]).is_file()
+    output = job["env"]["V1_RECALL_OUTPUT_DIR"]
+    assert output == "v1_recall_results_npu"
+    for suffix in ("json", "log", "txt", "md"):
+        assert f"{output}/**/*.{suffix}" in job["artifact_paths"]
+    baseline = REPO_ROOT / "tests/baseline/beam_v1_recall_npu.json"
+    assert (job["env"].get("V1_RECALL_NPU_CALIBRATE") == "1") == (not baseline.exists())

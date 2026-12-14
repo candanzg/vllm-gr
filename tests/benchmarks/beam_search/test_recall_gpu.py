@@ -18,7 +18,8 @@ from tests.benchmarks.beam_search.beam_recall import (
     make_repeated_results,
     set_sid_recall,
 )
-from tests.e2e import test_beam_v1_recall_gpu as benchmark
+from tests.e2e import beam_recall_gate as benchmark
+from tests.e2e import test_beam_search_recall_gpu as cuda
 from tests.helpers.result import write_json
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -35,10 +36,11 @@ def test_recall_validates_baseline_before_preparing_inputs(
         baseline.write_text("{", encoding="utf-8")
     monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(baseline))
     monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     prepare = Mock()
     monkeypatch.setattr(benchmark, "_prepare_inputs", prepare)
     with pytest.raises(ValueError):
-        benchmark.test_beam_v1_recall(tmp_path)
+        cuda.test_beam_search_recall_gpu(tmp_path)
     prepare.assert_not_called()
 
 
@@ -51,8 +53,9 @@ def test_recall_rejects_invalid_repeat_counts_before_measurement(
     monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(baseline))
     monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(tmp_path / "output"))
     monkeypatch.setenv("V1_RECALL_REPEATS", count)
+    monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     with pytest.raises(pytest.fail.Exception, match="Recall gate requires|positive integer"):
-        benchmark.test_beam_v1_recall(tmp_path)
+        cuda.test_beam_search_recall_gpu(tmp_path)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -79,6 +82,7 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(output))
     monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(baseline))
     monkeypatch.setenv("V1_RECALL_REPEATS", "3" if outcome == "explicit-three" else "1")
+    monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     monkeypatch.setenv("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
     monkeypatch.setenv("V1_RECALL_MODEL_REVISION", "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
@@ -116,12 +120,12 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     monkeypatch.setattr(benchmark, "_run_logged", measure)
     if outcome == "regression":
         with pytest.raises(AssertionError, match="Recall gate failed.*video"):
-            benchmark.test_beam_v1_recall(tmp_path)
+            cuda.test_beam_search_recall_gpu(tmp_path)
     elif outcome == "legacy-stats":
         with pytest.raises(AssertionError, match="requires native ModelRunner V2"):
-            benchmark.test_beam_v1_recall(tmp_path)
+            cuda.test_beam_search_recall_gpu(tmp_path)
     else:
-        benchmark.test_beam_v1_recall(tmp_path)
+        cuda.test_beam_search_recall_gpu(tmp_path)
     repeats = 1 if outcome in ("passed", "legacy-stats") else 3
     assert len(calls) == repeats * 2
     for index, (command, env) in enumerate(calls):

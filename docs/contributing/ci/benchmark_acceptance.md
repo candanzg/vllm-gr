@@ -9,6 +9,7 @@ workflow.
 | --- | --- | --- |
 | [Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
+| [Ascend five-task Recall](#ascend-five-task-recall) | Buildkite NPU Ready | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
 For CUDA Ready validation, the Buildkite Decode benchmark must pass.
@@ -233,7 +234,7 @@ data on CUDA.
 
 ```bash
 V1_RECALL_OUTPUT_DIR=v1_recall_results \
-  pytest --run-slow -sv tests/e2e/test_beam_v1_recall_gpu.py
+  pytest --run-slow -sv tests/e2e/test_beam_search_recall_gpu.py
 ```
 
 The pytest case prepares the pinned model and constraints, starts each task
@@ -254,6 +255,56 @@ engine/constraint/graph setup and group overhead about 564 seconds. The other
 residuals, not separately measured component costs. Updating the calibration
 does not shorten this already successful single run; confirmation would add
 two more complete runs only after a below-floor result.
+
+### Ascend five-task Recall
+
+The [NPU Ready job](../../../.buildkite/test-npu-ready.yml) runs an L4
+[pytest case](../../../tests/e2e/test_beam_search_recall_npu.py) on one Ascend
+device. Every worker must run the vendor ModelRunner V2 on NPU.
+
+The two platforms share the pinned OneRec-1.7B snapshot, task groups,
+constraint conversion, scoring, and confirmation policy. For video, ad,
+product and label_cond, sample 1,000 original row IDs per test Parquet
+without replacement using pandas `random_state=42`. The interactive split
+has exactly 1,000 rows, so it keeps source order. The shared workload
+fixes the ordered IDs, source hashes,
+ordered prompt tokens, SID boundaries, constraint contents and truncation.
+Use B=4, beam width 128, temperature 0.6 and three SID steps. Each run
+processes 5,000 requests in 1,250 batches.
+
+On Ascend, round scheduler capacity up to a multiple of 128 without changing
+the prompts. Use native Prefill with GR Prefill capture disabled. The xLLM
+Decode path must capture (4, 128). For each task, measure counter deltas
+around the 250 full batches. Each worker must report exactly 500 FULL Decode
+replays and zero Decode fallbacks. CUDA keeps its separate FULL Prefill check.
+
+#### Establish the first device reference
+
+Use a fresh output directory. The Ready job explicitly requests calibration
+until a reviewed Ascend profile is available.
+
+```bash
+V1_RECALL_NPU_CALIBRATE=1 V1_RECALL_OUTPUT_DIR=v1_recall_results_npu \
+  python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test' \
+  tests/e2e/test_beam_search_recall_npu.py
+```
+
+Calibration runs all tasks three times in fresh processes, rejects invalid
+inputs, missing replay evidence and zero SID hits per task, and writes
+`b4_baseline_candidate.json`. This mode has no historical SID floor.
+Review each task's measurements together with the commit, actual device,
+runner classes, input digests, group logs and Buildkite artifacts. Keep
+the raw evidence with the calibration provenance. Never substitute the
+Video-100 thresholds or a CUDA model profile.
+
+Commit the reviewed candidate as `tests/baseline/beam_v1_recall_npu.json`
+and remove `V1_RECALL_NPU_CALIBRATE` from NPU Ready in the same change.
+Run the command again without that variable in a fresh output directory.
+The gate requires a baseline for the measured device. A first result
+below its task floor triggers two complete confirmation runs. Equality
+passes. Three misses on the same task fail. Inspect `b4_repeat_summary.json`
+and `b4_repeat_summary.md` for the decision. The job never updates the
+accepted file.
 
 ### OneRec Video-100
 

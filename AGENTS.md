@@ -65,6 +65,10 @@ python -c 'import vllm_gr; print(vllm_gr.__file__)'
 Use explicit hook IDs for documentation changes. `tools/run_test.sh` selects an
 accelerator and may build NPU operators; check its documented prerequisites.
 
+Every new or moved pytest case declares exactly one L1-L5 level and at least
+one platform marker; `--strict-test-levels` rejects unclassified cases. See
+[validation levels](docs/contributing/ci/test_levels.md#validation-levels).
+
 Host-oriented tests can still require Torch and vLLM through
 `tests/conftest.py`. A CPU wheel or reference implementation does not establish
 a production CPU Beam runtime. Choose regression coverage for the changed

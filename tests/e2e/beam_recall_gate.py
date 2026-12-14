@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Gate native CUDA Beam Recall against fixed OneRec samples."""
+"""Run the fixed-sample Beam Recall gate in isolated measurement processes."""
 
 import os
 import shutil
@@ -9,18 +9,17 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
+from benchmarks.beam_search import compare_recall_baseline
 from benchmarks.beam_search.compare_recall_baseline import write_summary
 from benchmarks.beam_search.recall_diagnostics import effective_attention
-from tests.helpers.baseline import get_baseline_path, read_baseline
+from tests.helpers.baseline import read_baseline
 from tests.helpers.datasets import download_datasets
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.result import write_json
-
-pytestmark = [pytest.mark.gpu_test, pytest.mark.l4, pytest.mark.slow, pytest.mark.timeout(0)]
 
 
 def _run_logged(command: list[str], env: dict[str, str], log: Path) -> None:
@@ -85,25 +84,35 @@ def _prepare_inputs(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
     return dataset, triples
 
 
-def test_beam_v1_recall(tmp_path: Path) -> None:
+def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"]) -> None:
     if not (output := os.environ.get("V1_RECALL_OUTPUT_DIR", "")):
-        pytest.skip("Set V1_RECALL_OUTPUT_DIR to opt in to the Beam V1 Recall benchmark")
-    baseline = get_baseline_path(
-        "beam_v1_recall.json", override=os.environ.get("V1_RECALL_BASELINE_FILE") or None
-    )
-    read_baseline(baseline)
+        pytest.skip("Set V1_RECALL_OUTPUT_DIR to opt in to the Beam Search Recall benchmark")
+    npu = device == "npu"
+    calibrate = npu and os.environ.get("V1_RECALL_NPU_CALIBRATE") == "1"
+    override = os.environ.get("V1_RECALL_BASELINE_FILE")
+    try:
+        baseline = compare_recall_baseline.select_recall_baseline(
+            device, calibrate=calibrate, override=override
+        )
+    except ValueError as error:
+        pytest.fail(str(error))
+    if baseline is not None:
+        read_baseline(baseline)
+    workload = read_baseline(compare_recall_baseline.recall_baseline_path("cuda")) if npu else None
     output_dir = Path(output).resolve()
     if (output_dir / "runs").exists():
         pytest.fail(
             f"Refusing to mix results with an existing repeat directory: {output_dir / 'runs'}"
         )
-    raw_repeats = os.environ.get("V1_RECALL_REPEATS", "1")
+    raw_repeats = os.environ.get("V1_RECALL_REPEATS", "3" if calibrate else "1")
     try:
         repeats = int(raw_repeats)
     except ValueError:
         pytest.fail("V1_RECALL_REPEATS must be a positive integer")
     if repeats <= 0 or str(repeats) != raw_repeats:
         pytest.fail("V1_RECALL_REPEATS must be a positive integer")
+    if calibrate and repeats < 3:
+        pytest.fail("NPU calibration requires at least three independent measurements")
     if repeats == 2:
         pytest.fail("A configured Recall gate requires one screening run or at least three runs")
 
@@ -126,7 +135,19 @@ def test_beam_v1_recall(tmp_path: Path) -> None:
         subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True),
         encoding="utf-8",
     )
-    if shutil.which("nvidia-smi"):
+    # Record the measuring job with the results so that a later offline summary
+    # never attributes these measurements to a different Buildkite job.
+    write_json(
+        output_dir / "source_ci.json",
+        {
+            "build_url": os.environ.get("BUILDKITE_BUILD_URL"),
+            "job_id": os.environ.get("BUILDKITE_JOB_ID"),
+        },
+    )
+    if npu and shutil.which("npu-smi"):
+        with (output_dir / "npu.txt").open("w", encoding="utf-8") as stream:
+            subprocess.run(["npu-smi", "info"], stdout=stream, check=False)
+    if not npu and shutil.which("nvidia-smi"):
         with (output_dir / "gpu.csv").open("w", encoding="utf-8") as stream:
             subprocess.run(
                 ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv"],
@@ -135,17 +156,22 @@ def test_beam_v1_recall(tmp_path: Path) -> None:
             )
     env = {
         **os.environ,
-        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-        "VLLM_GR_TARGET_DEVICE": "cuda",
+        "VLLM_GR_TARGET_DEVICE": device,
         "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
         "V1_RECALL_DIAGNOSTICS": "1",
     }
     env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
-    memory_args = []
-    if memory := os.environ.get("V1_RECALL_GPU_MEMORY_UTILIZATION"):
-        memory_args = ["--gpu-memory-utilization", memory]
-    prefill_buckets = os.environ.get("V1_RECALL_PREFILL_TOKEN_BUCKETS", "").split()
-    bucket_args = ["--prefill-token-buckets", *prefill_buckets] if prefill_buckets else []
+    platform_args: list[str] = []
+    prefill_buckets: list[str] = []
+    if npu:
+        platform_args = ["--device", "npu"]
+    else:
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if memory := os.environ.get("V1_RECALL_GPU_MEMORY_UTILIZATION"):
+            platform_args.extend(["--gpu-memory-utilization", memory])
+        prefill_buckets = os.environ.get("V1_RECALL_PREFILL_TOKEN_BUCKETS", "").split()
+        if prefill_buckets:
+            platform_args.extend(["--prefill-token-buckets", *prefill_buckets])
     started = time.monotonic()
 
     def write_seconds(path: Path, start: float) -> None:
@@ -171,8 +197,7 @@ def test_beam_v1_recall(tmp_path: Path) -> None:
                     str(model_path),
                     "--model-revision",
                     revision,
-                    *memory_args,
-                    *bucket_args,
+                    *platform_args,
                     "--dataset-path",
                     str(dataset),
                     "--catalog-path",
@@ -195,24 +220,31 @@ def test_beam_v1_recall(tmp_path: Path) -> None:
                 env,
                 log,
             )
-            write_json(
-                group_dir / "attention_diagnostics.json",
-                {
-                    "effective_attention": effective_attention(
-                        log.read_text(encoding="utf-8", errors="replace")
-                    )
-                },
-            )
+            if not npu:
+                write_json(
+                    group_dir / "attention_diagnostics.json",
+                    {
+                        "effective_attention": effective_attention(
+                            log.read_text(encoding="utf-8", errors="replace")
+                        )
+                    },
+                )
             write_seconds(group_dir / "wall_seconds.txt", group_start)
         write_seconds(run_dir / "total_wall_seconds.txt", run_start)
 
     def compare(count: int) -> tuple[dict[str, Any], list[str]]:
         write_seconds(output_dir / "total_wall_seconds.txt", started)
         result, failures = write_summary(
-            output_dir, count, baseline, prefill_bucket_grid=",".join(prefill_buckets) or None
+            output_dir,
+            count,
+            None if calibrate else baseline,
+            prefill_bucket_grid=",".join(prefill_buckets) or None,
+            device=device,
+            workload=workload,
         )
+        expected_api = "ascend_v2" if npu else "native_v2"
         assert all(
-            task["graph_runtime"].get("stats_api") == "native_v2"
+            task["graph_runtime"].get("stats_api") == expected_api
             for run in result["runs"]
             for task in run["tasks"].values()
         ), "Recall gate requires native ModelRunner V2 graph statistics"

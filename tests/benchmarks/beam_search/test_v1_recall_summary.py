@@ -3,6 +3,8 @@
 """CI contracts for Beam Recall calibration and reporting artifacts."""
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from tests.benchmarks.beam_search.beam_recall import (
     set_sid_recall,
 )
 from tests.helpers.baseline import get_baseline_path, select_hardware_baseline
+from tests.helpers.paths import REPO_ROOT
 
 
 def test_committed_baseline_uses_measured_upgrade_calibration() -> None:
@@ -55,6 +58,7 @@ def test_cli_writes_repeat_artifacts_and_step_summary(
     step_summary = tmp_path / "github-summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
     monkeypatch.delenv("V1_RECALL_BASELINE_FILE", raising=False)
+    monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     monkeypatch.setattr(
         sys, "argv", ["compare_recall_baseline", "--result-dir", str(tmp_path), "--repeats", "10"]
     )
@@ -77,6 +81,7 @@ def test_cli_confirmed_failure_preserves_reports(
     baseline = tmp_path / "baseline.json"
     baseline.write_text(json.dumps(candidate), encoding="utf-8")
     monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(baseline))
+    monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     monkeypatch.setattr(
         sys, "argv", ["compare_recall_baseline", "--result-dir", str(tmp_path), "--repeats", "3"]
     )
@@ -87,6 +92,65 @@ def test_cli_confirmed_failure_preserves_reports(
     assert (tmp_path / "b4_baseline_candidate.json").exists()
     assert (tmp_path / "b4_repeat_summary.json").exists()
     assert "FAILED" in (tmp_path / "b4_repeat_summary.md").read_text(encoding="utf-8")
+
+
+def _run_summary_cli(root: Path, baseline: Path, repeats: int) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("GITHUB_STEP_SUMMARY", None)
+    env.pop("V1_RECALL_PREFILL_TOKEN_BUCKETS", None)
+    env["V1_RECALL_BASELINE_FILE"] = str(baseline)
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks/beam_search/compare_recall_baseline.py"),
+            "--result-dir",
+            str(root),
+            "--repeats",
+            str(repeats),
+        ],
+        cwd=root.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_cli_exit_status_separates_pass_pending_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch)
+    candidate, result, _, _ = summarize(tmp_path, 3)
+    candidate["source_ci"] = {"calibration_repeats": 3}
+    candidate["calibration_sid_recall32"] = {
+        task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
+    }
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(candidate), encoding="utf-8")
+
+    passed = _run_summary_cli(tmp_path, baseline, 1)
+    assert passed.returncode == 0, passed.stderr
+
+    set_sid_recall(tmp_path, 1, "video", 0.001)
+    pending = _run_summary_cli(tmp_path, baseline, 1)
+    assert pending.returncode == 2, pending.stderr
+    assert "needs confirmation" in pending.stderr
+    assert "video" in pending.stderr
+    report = json.loads((tmp_path / "b4_repeat_summary.json").read_text(encoding="utf-8"))
+    assert report["confirmation_required"] is True
+
+    for run in (1, 2, 3):
+        set_sid_recall(tmp_path, run, "video", 0.001)
+    failed = _run_summary_cli(tmp_path, baseline, 3)
+    assert failed.returncode == 1, failed.stderr
+    assert "Recall gate failed" in failed.stderr
+    assert (tmp_path / "b4_repeat_summary.md").exists()
+
+    two_repeats = _run_summary_cli(tmp_path, baseline, 2)
+    assert two_repeats.returncode == 2, two_repeats.stderr
+    assert "one screening run or at least three runs" in two_repeats.stderr
 
 
 pytestmark = pytest.mark.cpu_test

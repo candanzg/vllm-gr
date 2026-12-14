@@ -27,8 +27,33 @@ from tests.e2e.npu_offline_scenarios import (
     parse_scenario_spec,
     scenario_slug,
 )
+from tests.helpers.paths import REPO_ROOT
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
+
+
+def test_script_runs_directly_and_as_a_module(tmp_path: Path) -> None:
+    """Keep both supported invocations working without an installed package."""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    direct = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tests/e2e/run_offline_benchmark_npu.py"), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert direct.returncode == 0, direct.stderr
+    module = subprocess.run(
+        [sys.executable, "-m", "tests.e2e.run_offline_benchmark_npu", "--help"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert module.returncode == 0, module.stderr
 
 
 @pytest.mark.parametrize(
@@ -606,6 +631,13 @@ def test_verified_runner_uses_native_ascend_v2() -> None:
     )
     llm = SimpleNamespace(collective_rpc=Mock(return_value=[info]))
     assert driver.verify_npu_runner(llm) == ["vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner"]
+    assert driver.verify_npu_workers(llm) == [
+        {
+            "runner": "vllm_gr.v1.worker.npu.v2.runner.AscendGRModelRunner",
+            "device": "npu:0",
+            "native_v2": True,
+        }
+    ]
     legacy = driver.runner_identity(SimpleNamespace(model_runner=object(), device="npu:0"))
     llm.collective_rpc.return_value = [legacy]
     with pytest.raises(RuntimeError, match="Ascend ModelRunner V2"):

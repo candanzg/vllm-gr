@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 steps:
-  - label: "Beam V1 Performance Test"
+  - label: "Beam Search Performance Test"
     key: beam-v1-performance
     depends_on: upload-ready-pipeline
     timeout_in_minutes: 180

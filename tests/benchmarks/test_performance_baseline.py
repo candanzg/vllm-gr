@@ -20,7 +20,7 @@ from tests.benchmarks.beam_search.test_beam_v1_performance_ab import (
     rewrite_artifact_identity,
     write_pass,
 )
-from tests.e2e.test_beam_v1_performance_gpu import (
+from tests.e2e.beam_performance_gate import (
     compare_performance_baseline,
     load_baseline,
     make_baseline,
@@ -95,7 +95,7 @@ def prepare_benchmark(
         ),
     )
     monkeypatch.setattr(benchmark, "version", lambda _: "0.30.0")
-    monkeypatch.setattr(benchmark, "_prepare_triples", lambda _: tmp_path / "triples.json")
+    monkeypatch.setattr(benchmark, "prepare_triples", lambda _: tmp_path / "triples.json")
 
     def measure(*args: Any, **kwargs: Any) -> None:
         if fail_on_call is not None and run.call_count == fail_on_call:
@@ -362,7 +362,7 @@ def test_performance_case_writes_one_result_for_pass_failure_or_missing_baseline
         ),
     )
     monkeypatch.setattr(benchmark, "version", lambda _: "0.30.0")
-    monkeypatch.setattr(benchmark, "_prepare_triples", lambda _: tmp_path / "triples.json")
+    monkeypatch.setattr(benchmark, "prepare_triples", lambda _: tmp_path / "triples.json")
 
     def measure(*args: Any, **kwargs: Any) -> None:
         directory = Path(kwargs["env"]["V1_PERF_OUTPUT_DIR"])

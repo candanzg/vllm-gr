@@ -17,8 +17,10 @@ Verify the imported runtime before relying on a checkout.
   [configuration change skill](.agents/skills/vllm-gr-config-change/SKILL.md).
 - For performance tuning, benchmark runs, comparisons or result analysis, use the
   [benchmark skill](.agents/skills/vllm-gr-benchmark/SKILL.md).
-- Before selecting tests, read [validation levels](docs/contributing/ci/test_levels.md#validation-levels)
-  and the affected tests' fixtures and device requirements.
+- To select or run regression tests for a change, use the
+  [GR test skill](.agents/skills/vllm-gr-test/SKILL.md). Check the
+  [validation levels](docs/contributing/ci/test_levels.md#validation-levels)
+  and the affected tests' fixtures and device requirements before selection.
 - For documentation-only changes, use the
   [documentation checks](docs/contributing/pre_commit_setup.md#documentation-checks).
 - When changing agent guidance or tool integration, read

@@ -24,7 +24,11 @@ Read the [project instructions](../../../AGENTS.md). Use
 [development navigation](../../../docs/contributing/development.md) to locate
 the producer, its live consumers, the design contract and regression tests.
 For a documentation-only change, verify the changed claims, links or commands
-against their owners. Select the following checks when the diff warrants them.
+against their owners.
+
+Choose checks based on the diff, the execution paths it affects and the
+risks on each path. Review those paths even when none of the worked cases
+apply.
 
 ### Upstream compatibility and runtime patches
 
@@ -34,21 +38,25 @@ patched symbol and its callers at that upstream revision. For runtime evidence,
 confirm the imported package and provider. Trace plugin initialization into the
 affected main, EngineCore or worker process. When a patch moves or disappears,
 check the [ownership inventory](../../../docs/design/patch_inventory.yaml) for
-activation, contracts, tests and removal conditions. For example, removing an
-attention selector wrapper requires tracing both explicitly selected and
-marker-restored custom backends on the affected platforms.
+activation, contracts, tests and removal conditions. For changes to backend
+selection, trace the
+[selector cache across engine lifetimes](references/review-cases.md#upstream-patch-compatibility),
+including failed initialization.
 
 ### Beam scheduling, worker execution and results
 
 Follow one discriminating request through the changed boundary using the
 [Beam batch contract](../../../docs/design/feature/beam_batch_execution.md).
-For example, two prompts at width four occupy two native request slots and
-eight Decode rows. For a KV reorder change, follow the second request's parent
-index from operator output to its request-local pool slot and check where the
-offset is applied. Compare with the
-[multi-request reorder test](../../../tests/v1/beam/test_beam_decision.py).
-For asynchronous lifecycle changes, follow dispatch, receipt and retirement
-using the [scheduling contract](../../../docs/design/feature/async_scheduling.md).
+
+- For selection changes, compare
+  [cumulative scores and surviving paths](references/review-cases.md#beam-candidate-scores)
+  before judging row order.
+- For KV reorder, track
+  [the second request's offsets](references/review-cases.md#multi-request-kv-offsets)
+  from operator output through the KV write.
+- For asynchronous lifecycle changes, use the
+  [scheduling contract](../../../docs/design/feature/async_scheduling.md) to check
+  [when the next owner can reuse resources](references/review-cases.md#scheduler-cleanup).
 
 ### Validation and performance claims
 
@@ -56,8 +64,10 @@ Choose a test whose inputs reach the changed path and whose assertions would
 fail for the suspected regression. Check its fixtures,
 [level and platform](../../../docs/contributing/ci/test_levels.md), runner and
 actual outcome. Output parity, graph replay, Recall and latency each require
-different observations. For a replay claim, look for the counter for the
-claimed mode. For a performance or Recall comparison, use the
+different observations. For a replay claim, check
+[per-worker counter deltas](references/review-cases.md#cuda-and-ascend-replay)
+for the claimed mode and measured steps. For a performance or Recall comparison,
+use the
 [benchmark acceptance guide](../../../docs/contributing/ci/benchmark_acceptance.md)
 to check revisions, workload identity, runtime and measurement conditions.
 Identify the commit CI tested, including a synthetic merge when applicable.
@@ -65,9 +75,14 @@ Identify the commit CI tested, including a synthetic merge when applicable.
 ## Report findings
 
 Lead with actionable regressions introduced by the diff, ordered by severity.
-Give each a priority (P0-P3), a concise title, a changed path and line, and a
-reachable scenario explaining the impact. Check the surrounding code and tests
-before attributing a defect. If none qualify, report `No findings.`
-Summarize material validation gaps separately. For a re-review, also give the
-current disposition of prior findings. Deliver the review in chat by default.
-Post to the PR only when the user requests publication.
+For each finding, give a priority (P0-P3), a concise title and the changed
+`path:line` at the reviewed head. Describe the trigger, expected and actual
+behavior, and impact. Cite the code trace, test or observation that ties the
+regression to the change. Give a verification step with a specific assertion
+and distinguish proposed checks from results you observed.
+
+If no regression is supported, report `No findings.` List material validation
+gaps separately, including what remains unverified and how to check it.
+For a re-review, also give the current disposition of prior findings.
+Deliver the review in chat by default. Post to the PR only when the user
+requests publication.

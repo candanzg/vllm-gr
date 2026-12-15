@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "metric_scale": "fraction",
+  "sample_selection": "full test split",
+  "model": "OpenOneRec/OneRec-1.7B",
+  "model_revision": "be2a2a5bb3bf913f0e72e3ab0d5385797d8b11a2",
+  "dataset": "OpenOneRec/OpenOneRec-RecIF",
+  "dataset_revision": "8f7cf2ee0b949e955a87a708d02024687be232c8",
+  "modelscope_revision": "5ca672bdab869c5a67ced449dd69943cce8a202c",
+  "vllm_gr_commit": "851d332ab126177275f1d23eaf4ea35c768b461d",
+  "runtime": {
+    "device": "NVIDIA H20-3e",
+    "cuda": "13.0",
+    "torch": "2.14.0+cu130",
+    "vllm": "0.34.0",
+    "entrypoint": "GRLLM.beam_search",
+    "dtype": "bfloat16"
+  },
+  "settings": {
+    "beam_width": 32,
+    "candidate_width": 32,
+    "sid_steps": 3,
+    "max_tokens": 5,
+    "temperature": 0,
+    "ignore_eos": true,
+    "seed": 0,
+    "batch_sizes": [
+      4,
+      2,
+      1
+    ],
+    "tensor_parallel_size": 1,
+    "enable_prefix_caching": true,
+    "async_scheduling": true,
+    "enable_chunked_prefill": false,
+    "enforce_eager": true,
+    "beam_graph_enabled": false,
+    "prefill_graph_enabled": false,
+    "input_truncation": false,
+    "sid_stage_vocab": false
+  },
+  "item_mapping": "Maximum count_after_downsample, then smallest numeric item ID on ties.",
+  "constraint_table_digests": {
+    "PID": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+    "IID": "sha256:0addebd9dcaca02548de4424c992236e8830938691cf590d653e25370ae5ed67"
+  },
+  "tasks": {
+    "video": {
+      "sample_count": 38781,
+      "item_type": "PID",
+      "unconstrained": {
+        "sid_recall@32": 0.02787878248348579,
+        "item_recall@32": 0.02704064091276909
+      },
+      "constrained": {
+        "sid_recall@32": 0.029135810655111043,
+        "item_recall@32": 0.028221611139147954
+      }
+    },
+    "ad": {
+      "sample_count": 27677,
+      "item_type": "PID",
+      "unconstrained": {
+        "sid_recall@32": 0.07533752453902713,
+        "item_recall@32": 0.06986637520925872
+      },
+      "constrained": {
+        "sid_recall@32": 0.07541159326034812,
+        "item_recall@32": 0.06993356181942326
+      }
+    },
+    "product": {
+      "sample_count": 27910,
+      "item_type": "IID",
+      "unconstrained": {
+        "sid_recall@32": 0.06678045361223225,
+        "item_recall@32": 0.03630170388948591
+      },
+      "constrained": {
+        "sid_recall@32": 0.06692125482702126,
+        "item_recall@32": 0.03636618268470638
+      }
+    },
+    "label_cond": {
+      "sample_count": 34891,
+      "item_type": "PID",
+      "unconstrained": {
+        "sid_recall@32": 0.01881379561655281,
+        "item_recall@32": 0.01825534442183437
+      },
+      "constrained": {
+        "sid_recall@32": 0.019646581894726168,
+        "item_recall@32": 0.01901370390235717
+      }
+    },
+    "interactive": {
+      "sample_count": 1000,
+      "item_type": "PID",
+      "unconstrained": {
+        "sid_recall@32": 0.20242936507936504,
+        "item_recall@32": 0.19239047619047614
+      },
+      "constrained": {
+        "sid_recall@32": 0.2178428571428573,
+        "item_recall@32": 0.20650396825396825
+      }
+    }
+  }
+}

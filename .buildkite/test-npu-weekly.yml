@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "OneRec full Recall@32 (L5 NPU)"
+    key: l5-npu-full-recall
+    depends_on: upload-npu-weekly-pipeline
+    timeout_in_minutes: 1440
+    mirror_hardwares: a2b3_npu_1
+    env:
+      V1_FULL_RECALL_OUTPUT_DIR: full_recall_results_npu
+    command: >-
+      python -m pytest --run-slow --strict-test-levels -sv -m 'l5 and npu_test'
+      tests/e2e/test_beam_search_recall_full_npu.py
+    artifact_paths:
+      - "full_recall_results_npu/*.json"
+      - "full_recall_results_npu/*.log"

@@ -13,28 +13,43 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def test_weekly_full_recall_gpu() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "platform,image,hardware,other_image",
+    [("gpu", "cuda", "l4_1", "npu"), ("npu", "npu", "a2b3_npu_1", "cuda")],
+)
+def test_weekly_full_recall(platform: str, image: str, hardware: str, other_image: str) -> None:
     root = REPO_ROOT / ".buildkite"
-    schedule = json.loads((root / "schedules/weekly-gpu-recall.json").read_text())
+    flag = f"WEEKLY_{platform.upper()}_RECALL"
+    schedule = json.loads((root / f"schedules/weekly-{platform}-recall.json").read_text())
     assert schedule["cronline"] == "30 23 * * 6 Asia/Shanghai"
-    assert schedule["branch"] == "main" and schedule["env"] == {"WEEKLY_GPU_RECALL": "1"}
+    assert schedule["branch"] == "main" and schedule["env"] == {flag: "1"}
     steps = yaml.safe_load((root / "ci-steps.yml").read_text())["steps"]
     jobs = {step["key"]: step for step in steps if "key" in step}
-    upload = jobs["upload-cuda-weekly-pipeline"]
-    assert 'build.env("WEEKLY_GPU_RECALL") == "1"' in upload["if"]
+    upload = jobs[f"upload-{image}-weekly-pipeline"]
+    assert f'build.env("{flag}") == "1"' in upload["if"]
     assert (
         'build.branch == "main"' in upload["if"] and "build.pull_request.id == null" in upload["if"]
     )
-    assert upload["depends_on"] == "cuda-image-build"
-    for key in ("npu-image-build", "upload-merge-pipeline", "upload-cuda-nightly-pipeline"):
-        assert 'build.env("WEEKLY_GPU_RECALL") != "1"' in jobs[key]["if"]
+    assert upload["depends_on"] == f"{image}-image-build"
+    for key in (
+        f"{other_image}-image-build",
+        "upload-merge-pipeline",
+        "upload-npu-merge-pipeline",
+        "upload-cuda-nightly-pipeline",
+        "upload-npu-nightly-pipeline",
+    ):
+        assert f'build.env("{flag}") != "1"' in jobs[key]["if"]
     pipeline = REPO_ROOT / shlex.split(upload["command"])[-1]
     (job,) = yaml.safe_load(pipeline.read_text())["steps"]
     assert job["depends_on"] == upload["key"]
-    assert job["mirror_hardwares"] == "l4_1"
+    assert job["mirror_hardwares"] == hardware
     args = shlex.split(job["command"])
-    assert "l5 and gpu_test" in args and "--run-slow" in args and "--strict-test-levels" in args
-    assert args[-1] == "tests/e2e/test_beam_search_recall_full_gpu.py"
+    assert (
+        f"l5 and {platform}_test" in args
+        and "--run-slow" in args
+        and "--strict-test-levels" in args
+    )
+    assert args[-1] == f"tests/e2e/test_beam_search_recall_full_{platform}.py"
     assert (REPO_ROOT / args[-1]).is_file()
     output = job["env"]["V1_FULL_RECALL_OUTPUT_DIR"]
     assert f"{output}/*.json" in job["artifact_paths"]

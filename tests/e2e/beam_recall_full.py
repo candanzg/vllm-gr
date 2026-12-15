@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Measure the full OneRec splits in a fresh CUDA engine per catalog and mode."""
+"""Measure the full OneRec splits in a fresh engine per catalog and mode."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from benchmarks.beam_search.sid_validation import validate_sid_tokens
 from benchmarks.open_one_rec.tasks.recommendation import utils as sid
@@ -59,7 +59,7 @@ def _choose_item(entries: list[dict[str, int]]) -> int:
 
 
 def _compile_table(
-    model: Path, tokenizer: Any, mapping: dict[int, int], path: Path
+    model: Path, tokenizer: Any, mapping: dict[int, int], path: Path, device: Literal["cuda", "npu"]
 ) -> dict[str, Any]:
     from transformers import AutoConfig
 
@@ -76,7 +76,7 @@ def _compile_table(
     return {
         "path": str(path),
         "format": "constraint_table_v1",
-        "backend": "cuda",
+        "backend": device,
         "max_top_k": WIDTH,
         "digests": {"artifact": save_constraint_table_artifact(table, path), "tokenizer": digest},
     }
@@ -148,7 +148,9 @@ def _measure_task(
     return {"sid_recall@32": sid_total / len(rows), "item_recall@32": item_total / len(rows)}
 
 
-def measure_group(model: Path, data: Path, kind: str, mode: str, output: Path) -> None:
+def measure_group(
+    model: Path, data: Path, kind: str, mode: str, output: Path, *, device: Literal["cuda", "npu"]
+) -> None:
     import pyarrow.parquet as pq
     import torch
     from transformers import AutoTokenizer
@@ -156,6 +158,14 @@ def measure_group(model: Path, data: Path, kind: str, mode: str, output: Path) -
     from benchmarks.open_one_rec.open_one_rec_loader import DataLoaderWrapper
     from vllm_gr.entrypoints.gr import GRLLM
     from vllm_gr.sampling_params import BeamSearchParams
+
+    if device == "npu":
+        import torch_npu
+
+        from benchmarks.beam_search.runtime_checks_npu import verify_npu_workers
+
+        if not torch_npu.npu.is_available():
+            raise RuntimeError("Ascend full Recall requires an available NPU")
 
     tokenizer = AutoTokenizer.from_pretrained(model)
     raw = item.load_pid_mapping(str(data / f"sid2{kind.lower()}.json"))
@@ -174,8 +184,12 @@ def measure_group(model: Path, data: Path, kind: str, mode: str, output: Path) -
         "constraint_mode": "table" if constrained else "none",
     }
     result: dict[str, Any] = {"tasks": {}}
+    if device == "npu":
+        gr["npu_decode_execution"] = "xllm"
     if constrained:
-        table = _compile_table(model, tokenizer, mapping, output.with_suffix(".safetensors"))
+        table = _compile_table(
+            model, tokenizer, mapping, output.with_suffix(".safetensors"), device
+        )
         gr["constraint_table"] = table
         result["digest"] = table["digests"]["artifact"]
 
@@ -203,11 +217,20 @@ def measure_group(model: Path, data: Path, kind: str, mode: str, output: Path) -
         max_num_batched_tokens=TOKEN_BUDGET,
         max_num_seqs=WIDTH,
         max_logprobs=2 * WIDTH,
-        gpu_memory_utilization=0.9,
+        gpu_memory_utilization=0.5 if device == "npu" else 0.9,
     ) as engine:
+        if device == "npu":
+            workers = verify_npu_workers(engine)
+            print(f"Verified Ascend V2 workers: {workers}", flush=True)
+            platform = {
+                "device": torch_npu.npu.get_device_name(0),
+                "torch_npu": str(torch_npu.__version__),
+                "vllm_ascend": version("vllm-ascend"),
+            }
+        else:
+            platform = {"device": torch.cuda.get_device_name(0), "cuda": torch.version.cuda}
         result["runtime"] = {
-            "device": torch.cuda.get_device_name(0),
-            "cuda": torch.version.cuda,
+            **platform,
             "torch": str(torch.__version__),
             "vllm": version("vllm"),
             "entrypoint": "GRLLM.beam_search",
@@ -230,10 +253,11 @@ def measure_group(model: Path, data: Path, kind: str, mode: str, output: Path) -
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cuda", "npu"), default="cuda")
     parser.add_argument("model", type=Path)
     parser.add_argument("data", type=Path)
     parser.add_argument("kind", choices=GROUPS)
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    measure_group(args.model, args.data, args.kind, args.mode, args.output)
+    measure_group(args.model, args.data, args.kind, args.mode, args.output, device=args.device)

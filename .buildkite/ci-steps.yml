@@ -4,6 +4,9 @@
 steps:
   - label: "Build CUDA CI image"
     key: cuda-image-build
+    if: >-
+      build.env("WEEKLY_NPU_RECALL") != "1" ||
+      build.env("WEEKLY_GPU_RECALL") == "1"
     agents:
       queue: medium_cpu_queue_premerge
     command: bash .buildkite/common/scripts/build-ci-image.sh
@@ -12,7 +15,8 @@ steps:
     key: npu-image-build
     if: >-
       (build.branch == "main" && build.pull_request.id == null &&
-       build.env("WEEKLY_GPU_RECALL") != "1") ||
+       (build.env("WEEKLY_GPU_RECALL") != "1" ||
+        build.env("WEEKLY_NPU_RECALL") == "1")) ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
@@ -43,6 +47,7 @@ steps:
     if: &merge_condition >-
       build.env("NIGHTLY") != "1" &&
       build.env("WEEKLY_GPU_RECALL") != "1" &&
+      build.env("WEEKLY_NPU_RECALL") != "1" &&
       ((build.branch == "main" && build.pull_request.id == null) ||
        (build.pull_request.id != null &&
         build.pull_request.base_branch == "main" &&
@@ -74,6 +79,7 @@ steps:
     if: &nightly_condition >-
       (build.branch == "main" && build.pull_request.id == null &&
        build.env("WEEKLY_GPU_RECALL") != "1" &&
+       build.env("WEEKLY_NPU_RECALL") != "1" &&
        build.env("NIGHTLY") == "1") ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
@@ -101,6 +107,16 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-cuda-weekly.yml
+
+  - label: "Upload weekly NPU full Recall pipeline"
+    key: upload-npu-weekly-pipeline
+    if: >-
+      build.branch == "main" && build.pull_request.id == null &&
+      build.env("WEEKLY_NPU_RECALL") == "1"
+    depends_on: npu-image-build
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-npu-weekly.yml
 
   - wait: ~
     continue_on_failure: true

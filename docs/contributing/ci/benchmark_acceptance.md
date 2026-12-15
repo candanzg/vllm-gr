@@ -9,7 +9,7 @@ workflow.
 | --- | --- | --- |
 | [Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
-| [OneRec full-split Recall](#weekly-gpu-full-split-recall) | Buildkite CUDA Weekly | Per-task SID and item Recall@32 in both catalog modes |
+| [OneRec full-split Recall](#weekly-full-split-recall) | Buildkite CUDA and NPU Weekly | Per-task SID and item Recall@32 in both catalog modes |
 | [Ascend five-task Recall](#ascend-five-task-recall) | Buildkite NPU Ready | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
@@ -257,30 +257,41 @@ residuals, not separately measured component costs. Updating the calibration
 does not shorten this already successful single run; confirmation would add
 two more complete runs only after a below-floor result.
 
-### Weekly GPU full-split Recall
+### Weekly full-split Recall
 
-The [L5 CUDA job](../../../.buildkite/test-cuda-weekly.yml) evaluates all
-130,259 test samples twice, with and without catalog constraints. It uses
+The [L5 CUDA job](../../../.buildkite/test-cuda-weekly.yml) and the
+[L5 NPU job](../../../.buildkite/test-npu-weekly.yml) each evaluate all
+130,259 test samples twice, with and without catalog constraints. Both use
 Beam width 128, candidate width 128 and eager execution. Only the first 32
 ranked sequences count toward Recall@32. Product uses IID and the other four
 tasks use PID. For a shared SID, select the most frequent item after
 downsampling and break ties by the smallest numeric item ID.
 
-The test saves `full_recall_results/beam_search_recall_accuracy_full.json`
-before the comparison. Buildkite collects the JSON and logs even if a score
-fails. Each of the 20 scores must be within 3% of
-its [reference](../../../tests/baseline/beam_search_recall_accuracy_full.json)
-in either direction. Equality passes. The original reference used Beam width
-32 on H20. A failure can reflect the search width or GPU change. Inspect the
-recorded settings and device before attributing a difference to a code change.
+Each job saves the measured JSON before comparing all 20 scores with its
+own reference in `tests/baseline/`. Buildkite collects the result and worker
+logs even if a score fails. A relative change above 3% in either direction
+fails the job. A change of exactly 3% passes.
 
-After the pipeline lands on `main`, register the
-[schedule payload](../../../.buildkite/schedules/weekly-gpu-recall.json)
-once using the [Buildkite schedules API](https://buildkite.com/docs/apis/rest-api/pipeline-schedules#create-a-pipeline-schedule)
-or configure the same values in Settings > Schedules. Buildkite stores
-schedules outside the checkout. Use `30 23 * * 6 Asia/Shanghai` (Saturday at
-23:30 Beijing time) with `WEEKLY_GPU_RECALL=1` on `main`. This selects the
-weekly CUDA pipeline independently of Ready, Merge and Nightly.
+| Device | Reference and result filename | Artifact directory |
+| --- | --- | --- |
+| CUDA | `beam_search_recall_accuracy_full.json` | `full_recall_results/` |
+| Ascend | `beam_search_recall_accuracy_full_npu.json` | `full_recall_results_npu/` |
+
+The original CUDA reference used Beam width 32 on H20. Inspect the recorded
+settings and device when reviewing failures. Ascend requires a measured
+Beam 128 reference, verifies the V2 workers and records the device, Torch
+NPU and vLLM Ascend versions. A missing reference fails before inference.
+The weekly jobs never update their own references.
+
+Register the [CUDA schedule](../../../.buildkite/schedules/weekly-gpu-recall.json)
+and [NPU schedule](../../../.buildkite/schedules/weekly-npu-recall.json)
+separately in Buildkite after the corresponding reference and pipeline land
+on `main`. Use Settings > Schedules or the
+[Buildkite schedules API](https://buildkite.com/docs/apis/rest-api/pipeline-schedules#create-a-pipeline-schedule).
+Both use `30 23 * * 6 Asia/Shanghai` (Saturday at 23:30 Beijing time).
+`WEEKLY_GPU_RECALL=1` selects CUDA and `WEEKLY_NPU_RECALL=1` selects a
+single Ascend A2/B3 card. Each schedule skips the other device's image build
+and the regular merge and nightly jobs.
 
 ### Ascend five-task Recall
 

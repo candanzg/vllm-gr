@@ -36,7 +36,7 @@ and whether the default baseline was used.
 ### Beam latency
 
 Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance_gpu.py`
-once on the current checkout. This uses the pinned OneRec-1.7B revision,
+on the current checkout. Each run uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
 1/2/4, ten warmups and twenty measured calls per batch size. Prefix caching
 and chunked prefill are disabled. CUDA runs with Beam graphs and native
@@ -55,10 +55,35 @@ result_OneRec-1.7B_beam_v1_performance_1796285350123456789.json
 Its `reference` object contains timing samples, statistics, commit, GPU and
 runtime information, benchmark settings and workload fingerprints. Its
 `comparison` object records the comparison status, metric rows and failures.
+A `candidate` object records the calibration completion, run count and
+failures; it is diagnostic and does not change a passing latency verdict.
 The result remains available when the accepted baseline is missing or a
 latency regression fails the test. After review, complete result files can
 contribute to an accepted calibration; the comparator reads its `reference`
 object. A single result remains supported as a legacy baseline.
+
+Every run publishes `beam_v1_performance.json` next to its result, and CUDA
+Ready uploads `v1_performance_results/beam_v1_performance.json`. The first
+measurement still determines the comparison result. The run then repeats the
+same workload three more times on the same commit and uses all four runs to
+generate a schema 2 candidate. Only measurements from this run contribute to
+the candidate. A missing baseline or failed comparison still fails the test
+after the candidate is saved. An incomplete measurement prevents publication
+and is recorded as a calibration failure, which does not change a passing
+latency verdict. The result file must retain the completed comparison: a run
+fails when neither result update could save it.
+
+After reviewing the four runs, download the candidate and copy it to
+`tests/baseline/beam_v1_performance.json` in a separate change. Before
+editing the downloaded file, record the Buildkite artifact ID, URL and
+SHA256 for the candidate, fill them and the review comment URL under
+`source.calibration_runs`, and update the reference table below in the same
+change. The job never changes the accepted file. Each entry in
+`source.calibration_runs` points to the same job and candidate artifact, in
+measurement order. The artifact ID, URL, checksum and review comment URL are
+null because they are unavailable when the file is written. A local run with
+`V1_PERF_OUTPUT_DIR` set performs the same four measurements and writes the
+same candidate beside its result.
 
 The shared helpers in `tests/helpers/baseline.py` locate and read baseline
 JSON files. `tests/helpers/result.py` constructs result filenames and writes
@@ -101,8 +126,8 @@ comparison policy, including the existing floating-point boundary tolerance.
 
 After saving the combined JSON, the test deletes `commit.txt` and `gpu.csv`;
 their contents are preserved in `reference.commit` and `reference.hardware`.
-Other raw benchmark files are local intermediates; Buildkite uploads only
-the combined `result_*.json`. The test compares the run with
+Other raw benchmark files are local intermediates. Buildkite uploads the
+combined `result_*.json` and the candidate. The test compares the first run with
 `tests/baseline/beam_v1_performance.json`, or the file specified by
 `V1_PERF_BASELINE_FILE`. Each batch size's mean, p50 and p90 latency must be
 within +3% of the reference.
@@ -142,8 +167,10 @@ Baseline schema 2 retains all four original measurements, including each
 run's twenty samples per batch size, under `calibration.measurements`.
 The reader recomputes each run's statistics and their arithmetic means,
 rejecting inconsistent references or workloads. Aggregate references do not
-contain synthetic timing samples. Source commits, job IDs, artifact
-URLs and SHA256 values are retained under `source.calibration_runs`.
+contain synthetic timing samples. Source commits and job IDs are recorded
+under `source.calibration_runs`. A CI-generated candidate records the build
+and leaves the artifact ID, URL and SHA256 null until the promotion change
+fills them.
 The report's `baseline_commits` lists all measured commits; `baseline_commit`
 is the first measurement's provenance anchor. Neither is a version-equality
 gate. Reference CV is the average within-run CV.

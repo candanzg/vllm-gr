@@ -17,7 +17,11 @@ def test_buildkite_ready_runs_migrated_benchmarks() -> None:
     jobs = {step["key"]: step for step in ready["steps"] if "key" in step}
     assert "beam-v1-performance" in jobs
     assert "decode-benchmark" in jobs
-    assert "test_beam_v1_performance_gpu.py" in jobs["beam-v1-performance"]["command"]
+    beam = jobs["beam-v1-performance"]
+    assert "test_beam_v1_performance_gpu.py" in beam["command"]
+    output = beam["env"]["V1_PERF_OUTPUT_DIR"]
+    assert f"{output}/result_*.json" in beam["artifact_paths"]
+    assert f"{output}/beam_v1_performance.json" in beam["artifact_paths"]
     assert "test_beam_search_recall_gpu.py" in jobs["decode-benchmark"]["command"]
     assert "[compare]" not in jobs["beam-v1-performance"]["command"]
     assert "find-beam" not in jobs["beam-v1-performance"]["command"]

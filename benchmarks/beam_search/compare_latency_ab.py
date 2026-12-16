@@ -142,6 +142,8 @@ def measured_cases(
         raise ValueError(f"wrong {mode} case count in {root}")
     by_count = {}
     for case in cases:
+        if not isinstance(case, dict):
+            raise ValueError(f"unexpected {mode} case type in {root}")
         count = case.get("batch_size" if mode == "offline" else "concurrency")
         if case.get("mode") != mode or count not in COUNTS or count in by_count:
             raise ValueError(f"unexpected or duplicate {mode} B/C={count} in {root}")

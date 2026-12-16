@@ -11,6 +11,7 @@ import platform
 import statistics
 import subprocess
 import sys
+import tempfile
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
@@ -43,6 +44,8 @@ pytestmark = [pytest.mark.gpu_test, pytest.mark.l4, pytest.mark.slow, pytest.mar
 
 SCHEMA_VERSION = 1
 CALIBRATED_SCHEMA_VERSION = 2
+BASELINE_FILENAME = "beam_v1_performance.json"
+CANDIDATE_RUNS = 4
 MAX_BASELINE_REGRESSION_PERCENT = 3.0
 FIXED_WORKLOAD = {
     "model": "OpenOneRec/OneRec-1.7B",
@@ -350,40 +353,10 @@ def _prepare_triples(work_dir: Path) -> Path:
     return triples
 
 
-def test_beam_v1_performance(tmp_path: Path) -> None:
-    if not (output := os.environ.get("V1_PERF_OUTPUT_DIR", "")):
-        pytest.skip("Set V1_PERF_OUTPUT_DIR to opt in to the Beam V1 benchmark")
-
-    output_dir = Path(output).resolve()
-    baseline_file = get_baseline_path(
-        "beam_v1_performance.json", override=os.environ.get("V1_PERF_BASELINE_FILE")
-    )
-    if baseline_file.is_relative_to(output_dir):
-        pytest.fail("The accepted baseline must be outside the measurement output directory")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    model = str(FIXED_WORKLOAD["model"])
-    result_file = get_result_path(output_dir, model, "beam_v1_performance")
-    # A failed rerun must not reuse an earlier raw latency measurement.
-    (output_dir / "offline.json").unlink(missing_ok=True)
-    import torch
-
-    assert torch.cuda.is_available(), "Beam performance requires a visible CUDA device"
-    # The pinned text model uses the native V2 runner in the CUDA GR worker.
-    write_json(
-        output_dir / "runtime.json",
-        {
-            "python": platform.python_version(),
-            "torch": torch.__version__,
-            "cuda": torch.version.cuda,
-            "vllm": version("vllm"),
-            "vllm_gr": version("vllm-gr"),
-            "device": torch.cuda.get_device_name(),
-            "runner": "v2",
-            "beam_graph_enabled": True,
-            "graph_replay_verified": False,
-        },
-    )
-    triples = _prepare_triples(tmp_path)
+def _run_measurement(output_dir: Path, triples: Path, runtime: dict[str, Any]) -> dict[str, Any]:
+    for name in ("offline.json", "commit.txt", "gpu.csv"):
+        (output_dir / name).unlink(missing_ok=True)
+    write_json(output_dir / "runtime.json", runtime)
     env = dict(os.environ)
     env.pop("VLLM_USE_V2_MODEL_RUNNER", None)
     subprocess.run(
@@ -412,7 +385,105 @@ def test_beam_v1_performance(tmp_path: Path) -> None:
         },
         check=True,
     )
-    measurement = read_measurement(output_dir)
+    return read_measurement(output_dir)
+
+
+def _artifact_path(path: Path) -> str:
+    """Record a repository-relative POSIX path for repository artifacts."""
+    resolved = path.resolve()
+    if resolved.is_relative_to(REPO_ROOT):
+        return resolved.relative_to(REPO_ROOT).as_posix()
+    return str(path)
+
+
+def _write_baseline_candidate(path: Path, runs: list[dict[str, Any]]) -> None:
+    candidate = make_calibrated_baseline(runs)
+    # The job embeds all measurements in one artifact. Buildkite assigns its
+    # ID and URL after the test exits, and review happens after publication.
+    candidate["source"] = {
+        "selection": "Equal arithmetic mean of per-run statistics from this checkout.",
+        "comment_url": None,
+        "calibration_runs": [
+            {
+                "build_url": os.environ.get("BUILDKITE_BUILD_URL"),
+                "job_id": os.environ.get("BUILDKITE_JOB_ID"),
+                "attempt": int(os.environ.get("BUILDKITE_RETRY_COUNT") or 0) + 1,
+                "artifact_id": None,
+                "artifact_path": _artifact_path(path),
+                "artifact_url": None,
+                "artifact_sha256": None,
+                "commit": run["commit"],
+            }
+            for run in runs
+        ],
+    }
+    # A unique temporary file keeps a stale or linked path from corrupting
+    # another file and lets concurrent publishers share an output directory.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f"{path.name}.", suffix=".tmp"
+    )
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        write_json(temporary, candidate)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _update_result(path: Path, result: dict[str, Any]) -> None:
+    """Replace the result atomically so a failed update keeps the previous file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f"{path.name}.", suffix=".tmp"
+    )
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        write_json(temporary, result)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def test_beam_v1_performance(tmp_path: Path) -> None:
+    if not (output := os.environ.get("V1_PERF_OUTPUT_DIR", "")):
+        pytest.skip("Set V1_PERF_OUTPUT_DIR to opt in to the Beam V1 benchmark")
+
+    output_dir = Path(output).resolve()
+    baseline_file = get_baseline_path(
+        BASELINE_FILENAME, override=os.environ.get("V1_PERF_BASELINE_FILE")
+    )
+    if baseline_file.is_relative_to(output_dir):
+        pytest.fail("The accepted baseline must be outside the measurement output directory")
+    candidate_file = Path(output) / BASELINE_FILENAME
+    if candidate_file.resolve() == get_baseline_path(BASELINE_FILENAME):
+        pytest.fail("The candidate must not replace the checked-in baseline")
+    # Never publish an old candidate when a retry fails during measurement.
+    candidate_file.unlink(missing_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model = str(FIXED_WORKLOAD["model"])
+    result_file = get_result_path(output_dir, model, "beam_v1_performance")
+    import torch
+
+    assert torch.cuda.is_available(), "Beam performance requires a visible CUDA device"
+    # The pinned text model uses the native V2 runner in the CUDA GR worker.
+    runtime = {
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "vllm": version("vllm"),
+        "vllm_gr": version("vllm-gr"),
+        "device": torch.cuda.get_device_name(),
+        "runner": "v2",
+        "beam_graph_enabled": True,
+        "graph_replay_verified": False,
+    }
+    triples = _prepare_triples(tmp_path)
+    measurement = _run_measurement(output_dir, triples, runtime)
     result = make_baseline(measurement)
     result["comparison"] = {"complete": False, "failures": ["Comparison has not completed"]}
     write_json(result_file, result)
@@ -423,10 +494,45 @@ def test_beam_v1_performance(tmp_path: Path) -> None:
     try:
         report = compare_performance_baseline(baseline_file, result_file)
     except (OSError, ValueError, KeyError, TypeError) as error:
-        result["comparison"] = {"complete": False, "failures": [str(error)]}
-        write_json(result_file, result)
-        pytest.fail(str(error))
+        report = {"complete": False, "failures": [str(error)]}
     result["comparison"] = report
-    write_json(result_file, result)
+    comparison_saved = False
+    try:
+        _update_result(result_file, result)
+        comparison_saved = True
+    except OSError as error:
+        print(f"Performance result update failed: {error}", flush=True)
     print(json.dumps(report, indent=2), flush=True)
-    assert not report["failures"], "\n".join(report["failures"])
+
+    # Finish the candidate even if the first run failed the comparison. A
+    # calibration failure is recorded separately so it cannot mask the gate.
+    runs = [measurement]
+    calibration_failure: str | None = None
+    try:
+        for number in range(2, CANDIDATE_RUNS + 1):
+            run = _run_measurement(tmp_path / f"run-{number}", triples, runtime)
+            if run["commit"] != measurement["commit"]:
+                raise ValueError("Candidate measurements must come from the same commit")
+            runs.append(run)
+        _write_baseline_candidate(candidate_file, runs)
+        print(f"Performance baseline candidate: {candidate_file}", flush=True)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        calibration_failure = str(error)
+        print(f"Performance baseline candidate failed: {error}", flush=True)
+    result["candidate"] = {
+        "complete": calibration_failure is None,
+        "runs": len(runs),
+        "failures": [] if calibration_failure is None else [calibration_failure],
+    }
+    try:
+        _update_result(result_file, result)
+        comparison_saved = True
+    except OSError as error:
+        print(f"Performance result update failed: {error}", flush=True)
+
+    if not report["complete"]:
+        pytest.fail(report["failures"][0] if report["failures"] else "Comparison incomplete")
+    failures = list(report["failures"])
+    failures.extend(f"Calibration: {failure}" for failure in result["candidate"]["failures"])
+    assert not report["failures"], "\n".join(failures)
+    assert comparison_saved, "The result file does not contain the completed comparison"

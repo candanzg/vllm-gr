@@ -11,7 +11,8 @@ steps:
   - label: "Build Native NPU CI image"
     key: npu-image-build
     if: >-
-      (build.branch == "main" && build.pull_request.id == null) ||
+      (build.branch == "main" && build.pull_request.id == null &&
+       build.env("WEEKLY_GPU_RECALL") != "1") ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
        build.pull_request.draft == false &&
@@ -51,6 +52,7 @@ steps:
     key: upload-merge-pipeline
     if: &merge_condition >-
       build.env("NIGHTLY") != "1" &&
+      build.env("WEEKLY_GPU_RECALL") != "1" &&
       ((build.branch == "main" && build.pull_request.id == null) ||
        (build.pull_request.id != null &&
         build.pull_request.base_branch == "main" &&
@@ -81,6 +83,7 @@ steps:
     key: upload-cuda-nightly-pipeline
     if: &nightly_condition >-
       (build.branch == "main" && build.pull_request.id == null &&
+       build.env("WEEKLY_GPU_RECALL") != "1" &&
        build.env("NIGHTLY") == "1") ||
       (build.pull_request.id != null &&
        build.pull_request.base_branch == "main" &&
@@ -98,6 +101,16 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
     command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-npu-nightly.yml
+
+  - label: "Upload weekly CUDA full Recall pipeline"
+    key: upload-cuda-weekly-pipeline
+    if: >-
+      build.branch == "main" && build.pull_request.id == null &&
+      build.env("WEEKLY_GPU_RECALL") == "1"
+    depends_on: cuda-image-build
+    agents:
+      queue: medium_cpu_queue_premerge
+    command: python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/test-cuda-weekly.yml
 
   - wait: ~
     continue_on_failure: true

@@ -3,12 +3,16 @@
 """Shared eligibility, slicing policy and projection scratch for CUDA Beam Decode."""
 
 from collections.abc import Iterator
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from vllm_gr.ops.cuda.unconstrained_topk_mcap import LOCAL_TILE_SIZE
-from vllm_gr.ops.sliced_logits import uses_direct_qwen_logits
+from vllm_gr.config.models import deployment_for
+from vllm_gr.ops.cuda.unconstrained_topk_mcap import LOCAL_TILE_SIZE, slice_histogram
+from vllm_gr.ops.sliced_logits import get_vocab_slice, uses_direct_qwen_logits
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceKey, SliceOrderCache
 
 SLICE_AUTO = -1
 HEAD_SLICE_MIN_COLS = 16384
@@ -67,6 +71,23 @@ def eligible_head(
     return weight, processor
 
 
+def unconstrained_head_weight(worker: Any) -> torch.Tensor | None:
+    """Check the automatic Decode head without allocating a transposed copy."""
+    settings = deployment_for(getattr(worker, "vllm_config", None))
+    if settings.unconstrained_head_layout != "transposed":
+        return None
+    hf_config = getattr(worker.model_config, "hf_config", None)
+    if getattr(hf_config, "architectures", None) != ["Qwen3ForCausalLM"]:
+        return None
+    projection = eligible_head(worker)
+    if projection is None:
+        return None
+    weight, processor = projection
+    if weight.shape[0] != processor.org_vocab_size or get_vocab_slice(processor):
+        return None
+    return weight
+
+
 def projection_accepts(hidden: torch.Tensor, weight_t: torch.Tensor) -> bool:
     return (
         hidden.ndim == 2
@@ -111,13 +132,91 @@ def head_slice_plan(
     return forced or rows >= min_rows, cols
 
 
+class SliceOrder:
+    """Freeze a shared projection order for one Decode step and geometry."""
+
+    def __init__(self, key: "SliceKey", cache: "SliceOrderCache | None") -> None:
+        self.key, self.cache = key, cache
+        _, _, top_k, vocab_size, cols = key
+        self.starts = tuple(range(0, vocab_size, cols))
+        self.cols = cols
+        self.last_start = vocab_size - max(top_k, LOCAL_TILE_SIZE)
+        self._pending: list[tuple[torch.Tensor, torch.Event]] = []
+        self._order: tuple[int, ...] | None = None
+        if cache is not None:
+            index = cache.lookup(key)
+            if index == -1:
+                self._order = self.starts
+            elif index is not None and 0 <= index < len(self.starts):
+                if self.starts[index] <= self.last_start:
+                    self._order = self._preferred(index)
+
+    def _preferred(self, index: int) -> tuple[int, ...]:
+        # Never trust a persisted permutation. Rebuild every offset exactly once.
+        start = self.starts[index]
+        return (start,) + tuple(s for s in reversed(self.starts) if s != start)
+
+    def observe(self, tokens: torch.Tensor, valid: torch.Tensor) -> None:
+        if self._order is not None or len(self._pending) == 2:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        hist = slice_histogram(tokens, valid, self.cols, len(self.starts))
+        host = torch.empty_like(hist, device="cpu", pin_memory=True)
+        host.copy_(hist, non_blocking=True)
+        ready = torch.Event()
+        ready.record(torch.cuda.current_stream(tokens.device))
+        self._pending.append((host, ready))
+
+    def order(self) -> tuple[int, ...] | None:
+        if self._order is not None or len(self._pending) < 2:
+            return self._order
+        if torch.cuda.is_current_stream_capturing() or not all(
+            event.query() for _, event in self._pending
+        ):
+            return None
+        first, second = (hist.tolist() for hist, _ in self._pending)
+        self._pending.clear()
+        self._order = self.starts
+        winner = first.index(max(first))
+        start = self.starts[winner]
+        if (
+            start <= self.last_start
+            and 2 * first[winner] > sum(first)
+            and 2 * second[winner] > sum(second)
+        ):
+            self._order = self._preferred(winner)
+        else:
+            winner = -1
+        if self.cache is not None:
+            self.cache.save(self.key, winner)
+        return self._order
+
+
+def head_slice_order(
+    head: Any, step: int, rows: int, top_k: int, vocab: int, cols: int
+) -> SliceOrder:
+    """The same head serves all adapters. Reloading its weights clears these hints."""
+    plans = getattr(head, "_gr_slice_orders", None)
+    if plans is None:
+        plans = head._gr_slice_orders = {}
+    key = (step, rows, top_k, vocab, cols)
+    if key not in plans:
+        plans[key] = SliceOrder(key, getattr(head, "_gr_slice_cache", None))
+    return cast(SliceOrder, plans[key])
+
+
 def project_slices(
-    hidden: torch.Tensor, weight_t: torch.Tensor, tile: torch.Tensor
+    hidden: torch.Tensor,
+    weight_t: torch.Tensor,
+    tile: torch.Tensor,
+    *,
+    order: tuple[int, ...] | None = None,
 ) -> Iterator[tuple[int, torch.Tensor]]:
     """Project a compact block, then let its reducer finish before reusing it."""
     rows, cols = tile.shape
     vocab_size = weight_t.shape[1]
-    for start in range(0, vocab_size, cols):
+    for start in range(0, vocab_size, cols) if order is None else order:
         width = min(cols, vocab_size - start)
         target = tile.view(-1)[: rows * width].view(rows, width)
         weight_tile = weight_t[:, start : start + width]
@@ -219,7 +318,18 @@ def worker_slice_workspace(worker: Any, device: torch.device) -> ProjectionSlice
 
 
 def close_head_slice_workspace(runner: Any) -> None:
-    """Release projection storage on full ModelRunner reload or shutdown."""
+    """Release projection storage on full ModelRunner reload or shutdown.
+
+    SliceOrder.order() only polls events. Callers must synchronize the sampling
+    stream first to guarantee persistence of a just-completed second batch.
+    """
+    head = getattr(getattr(runner, "model", None), "lm_head", None)
+    cache = getattr(head, "_gr_slice_cache", None)
+    if head is not None and cache is not None:
+        # The second batch may be the last one before a graceful shutdown.
+        for plan in getattr(head, "_gr_slice_orders", {}).values():
+            plan.order()
+        cache.drain()
     workspace = getattr(runner, "_gr_head_slice_workspace", None)
     if workspace is not None:
         delattr(runner, "_gr_head_slice_workspace")

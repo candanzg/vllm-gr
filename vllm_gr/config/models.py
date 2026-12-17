@@ -140,9 +140,16 @@ class DeploymentOptions:
                 raise ValueError(f"gr.{key} requires a positive integer")
         if any(v not in SUPPORTED_BEAM_BATCH_SIZES for v in self.beam_batch_sizes):
             raise ValueError("gr.beam_batch_sizes entries must be in 1..8")
-        if self.topk_keep > 256 or self.topk_select not in ("i32", "i64", "flash"):
+        if self.topk_keep > 256 or self.topk_select not in (
+            "i32",
+            "i64",
+            "flash",
+            "flash_wide",
+            "flash_sliced",
+        ):
             raise ValueError(
-                "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
+                "gr.topk_keep must be in 1..256 and topk_select must be "
+                "i32, i64, flash, flash_wide or flash_sliced"
             )
         for key in (
             "beam_only",

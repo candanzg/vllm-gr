@@ -455,6 +455,21 @@ def test_common_prefill_grid_and_head_defaults_round_trip() -> None:
         assert custom.deployment.head_slice == overrides["head_slice"]
 
 
+def test_topk_selection_config_round_trip(tmp_path: Path) -> None:
+    assert load_gr_config().deployment.topk_select == "i64"
+    path = tmp_path / "selector.yaml"
+    path.write_text("gr:\n  topk_select: flash_sliced\n")
+    sliced = load_gr_config(path)
+    assert sliced.deployment.topk_select == "flash_sliced"
+    assert gr_config_from_mapping(gr_config_to_mapping(sliced)) == sliced
+    config = load_gr_config(path, overrides={"topk_select": "flash_wide"})
+    assert config.deployment.topk_select == "flash_wide"
+    assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
+    for invalid in ("wide", None):
+        with pytest.raises(ValueError, match="topk_select"):
+            load_gr_config(path, overrides={"topk_select": invalid})
+
+
 def test_driver_rejects_mapping_in_place_of_file() -> None:
     with pytest.raises(TypeError, match="file path"):
         load_gr_config(stepped_table_mapping())

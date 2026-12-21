@@ -922,6 +922,35 @@ def test_sliced_head_non_divisible_vocab_peak_allocation():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.l2  # type: ignore[misc]
+def test_wide_projection_reuses_only_matching_decode_storage() -> None:
+    weight = torch.randn((16, 32768), device="cuda", dtype=torch.bfloat16)
+    ready = CUDAEvent(external=True)
+    ready.record()
+    shared = torch.empty((1024, 32768), device=weight.device, dtype=weight.dtype)
+    buffers = _HeadLogits((weight, ready), weight.device, wide_logits=shared)
+    owner = SimpleNamespace(
+        _head_layout=(weight, ready),
+        _head_buffers=buffers,
+        _head_slice_request=SLICE_AUTO,
+        _head_slice_min_rows=1024,
+        _head_slice_max_bytes=128 * 2**20,
+        _flash_temperature_ok=True,
+    )
+    assert not buffers.can_project_wide(512)
+    assert not buffers.can_project_wide(2048)
+    assert buffers.can_project_wide(1024)
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) == 0
+    hidden = torch.randn((1024, 16), device=weight.device, dtype=weight.dtype)
+    logits = GPUBeamStageRunner._try_transposed_head_logits(owner, hidden)
+    assert logits is not None
+    assert logits.data_ptr() == shared.data_ptr()
+    assert buffers.full is None
+    assert torch.equal(logits, hidden @ weight)
+    owner._flash_temperature_ok = False
+    assert GPUBeamStageRunner.head_slice_cols(owner, 1024) > 0
+
+
 def test_transposed_head_gemm_only_when_slicing_is_requested():
     rows, hidden_size, vocab_size = 2, 8, 4096
     transposed = torch.randn((hidden_size, vocab_size), dtype=torch.bfloat16, device="cuda")
@@ -1026,3 +1055,273 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
         for index in (0, 2, 3):
             got, want = result[index], expected[index]
             assert torch.equal(got, want)
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("persist", ["0", "1"])
+@pytest.mark.parametrize(
+    ("widths", "candidates", "per_parent"),
+    [
+        pytest.param((256,) * 3, (256,) * 3, None, id="fixed"),
+        pytest.param((64, 256, 256), (64,) * 3, (64, 64, 128), id="override"),
+    ],
+)
+def test_flash_sliced_probes_before_first_decode(
+    tmp_path, monkeypatch, persist, widths, candidates, per_parent
+):
+    from tests.helpers.gr_config import worker_config
+    from vllm_gr.config import GRConfig, resolve_candidate_width
+    from vllm_gr.config.beam_widths import stage_candidate_width
+    from vllm_gr.config.models import (
+        ConstraintConfig,
+        ConstraintMode,
+        DeploymentOptions,
+    )
+    from vllm_gr.ops.cuda import unconstrained_topk_mcap as mcap
+    from vllm_gr.v1.worker.cuda import head_projection
+    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
+        make_load_model_with_beam_postprocess_workspace,
+    )
+
+    flashinfer_topk = pytest.importorskip("flashinfer.topk")
+    monkeypatch.setenv("VLLM_GR_SLICE_ORDER_CACHE", persist)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    vocab = 176384
+    model = torch.nn.Module()
+    model.lm_head = torch.nn.Linear(8, vocab, bias=False, device="cuda", dtype=torch.bfloat16)
+    weight = model.lm_head.weight
+    monkeypatch.setattr(head_projection, "unconstrained_head_weight", lambda _: weight)
+    cfg = GRConfig(
+        beam_worker_decision=True,
+        beam_max_decode_steps=3,
+        constraint=ConstraintConfig(mode=ConstraintMode.NONE),
+        deployment=DeploymentOptions(
+            topk_select="flash_sliced",
+            beam_batch_sizes=(4,),
+            beam_width=widths,
+            candidate_width=candidates,
+        ),
+    )
+    # The second Decode stage consumes the preceding stage's retained beams.
+    rows = 4 * widths[1]
+    k = stage_candidate_width(widths[2], resolve_candidate_width(cfg), per_parent, 2)
+    runner = SimpleNamespace(
+        device=weight.device,
+        model_config=SimpleNamespace(dtype=weight.dtype, get_vocab_size=lambda: vocab),
+        vllm_config=worker_config(
+            cfg, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4))
+        ),
+        get_model=lambda: model,
+    )
+    load = make_load_model_with_beam_postprocess_workspace(lambda self: None)
+    probe = Mock(wraps=flashinfer_topk.can_implement_filtered_topk)
+    monkeypatch.setattr(flashinfer_topk, "can_implement_filtered_topk", probe)
+    mcap._flash_topk_kernel.cache_clear()
+    try:
+        load(runner)
+        pool = runner._beam_postprocess_workspaces
+        assert pool.keys[0].top_k == max(candidates)
+        assert pool.require(pool.keys[0]).flash_logits is None
+        assert mcap._flash_topk_kernel.cache_info().misses == 1
+        if not mcap._flash_topk_kernel(weight.device.index):
+            pytest.skip("FilteredTopK not available")
+        probe.assert_called_once_with()
+        # Each miss in FlashInfer's module cache invokes build_and_load().
+        builds = flashinfer_topk.get_topk_module.cache_info().misses
+        logits = torch.randn((rows, 16384), device=weight.device, dtype=weight.dtype)
+        temperatures = torch.ones(rows, device=weight.device)
+        scratch = mcap.allocate_mcap_topk_scratch(
+            rows, vocab, k, weight.device, select="flash_sliced"
+        )
+        assert mcap._try_flash_slice(logits, temperatures, k, scratch, rows, 0)
+        assert mcap._flash_topk_kernel.cache_info().misses == 1
+        probe.assert_called_once_with()
+        assert flashinfer_topk.get_topk_module.cache_info().misses == builds
+    finally:
+        mcap._flash_topk_kernel.cache_clear()
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_flash_sliced_calibration_freezes_per_step_and_resets_on_reload(tmp_path):
+    from vllm_gr.v1.worker.cuda.head_projection import (
+        close_head_slice_workspace,
+        head_slice_order,
+    )
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceOrderCache
+    from vllm_gr.v1.worker.lm_head_cache import _refresh_head_cache
+
+    cols = 1024
+    vocab = 3 * cols + 5
+    weight = torch.empty((vocab, 8), dtype=torch.bfloat16, device="cuda")
+    head = SimpleNamespace(
+        weight=weight,
+        _gr_unconstrained_head_layout=(weight.T.contiguous(), CUDAEvent(external=True)),
+        _gr_slice_cache=SliceOrderCache(tmp_path),
+    )
+
+    def plan(step, rows=1):
+        return head_slice_order(head, step, rows, 4, vocab, cols)
+
+    hot, drift, short = plan(0), plan(1), plan(2)
+    valid = torch.tensor([[True, True, True, False]], device="cuda")
+
+    def observe(order, a, b):
+        tokens = torch.tensor([[a, a + 1, b, b + 1]], dtype=torch.int32, device="cuda")
+        order.observe(tokens, valid)
+
+    for i in range(2):
+        assert hot.order() is None
+        observe(hot, cols, 0)
+        observe(drift, i * cols, 0)
+        observe(short, 3 * cols, 0)
+    torch.accelerator.synchronize()
+    # Even a graceful stop immediately after batch two must publish ready hints.
+    close_head_slice_workspace(SimpleNamespace(model=SimpleNamespace(lm_head=head)))
+    restored = SimpleNamespace(_gr_slice_cache=SliceOrderCache(tmp_path))
+    assert head_slice_order(restored, 0, 1, 4, vocab, cols).order() == (cols, 3 * cols, 2 * cols, 0)
+    for step in (1, 2):
+        assert head_slice_order(restored, step, 1, 4, vocab, cols).order() == tuple(
+            range(0, vocab, cols)
+        )
+    for i in range(5):
+        key = [0, 1, 4, vocab, cols]
+        key[i] += 4
+        assert head_slice_order(restored, *key).order() is None
+    assert plan(0, rows=2).order() is None
+    assert plan(0).order() == (cols, 3 * cols, 2 * cols, 0)
+    assert drift.order() == short.order() == (0, cols, 2 * cols, 3 * cols)
+    observe(hot, 0, 0)
+    assert plan(0).order() == (cols, 3 * cols, 2 * cols, 0)
+    _refresh_head_cache(head, head)
+    assert head._gr_slice_cache is None
+    assert plan(0).order() is None
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_flash_sliced_bounds_pending_calibration(monkeypatch, tmp_path):
+    import weakref
+
+    from vllm_gr.v1.worker.cuda import head_projection as hp
+    from vllm_gr.v1.worker.cuda.slice_order_cache import SliceOrderCache
+
+    monkeypatch.setattr(hp, "MAX_SLICE_ORDERS", 2)
+    cache = SliceOrderCache(tmp_path)
+    head = SimpleNamespace(_gr_slice_cache=cache)
+
+    def plan(k):
+        return hp.head_slice_order(head, 0, 1024, k, 32768, 16384)
+
+    def observe(k):
+        tokens = torch.full((1024, k), 20000, device="cuda", dtype=torch.int32)
+        plan(k).observe(tokens, torch.ones_like(tokens, dtype=torch.bool))
+
+    observe(1)
+    observe(2)
+    cold = weakref.ref(plan(2)._pending[0][0])
+    hot = plan(1)
+    observe(3)
+    assert cold() is None
+    assert plan(1) is hot
+    observe(1)
+    torch.accelerator.synchronize()
+    # A ready decision survives eviction even without a third request.
+    for k in range(4, 20):
+        observe(k)
+        assert len(head._gr_slice_orders) == 2
+    cache.drain()
+    assert not hot._pending
+    assert SliceOrderCache(tmp_path).lookup(hot.key) == 1
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@torch.inference_mode()
+def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkeypatch):
+    from tests.helpers.gr_config import worker_config
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        ConstraintConfig,
+        ConstraintMode,
+        DeploymentOptions,
+    )
+    from vllm_gr.ops.cuda.unconstrained_topk_mcap import allocate_mcap_topk_scratch
+    from vllm_gr.v1.worker.cuda import head_projection as hp
+    from vllm_gr.v1.worker.cuda.slice_order_cache import (
+        SliceOrderCache,
+        prepare_slice_cache,
+    )
+    from vllm_gr.v1.worker.cuda.v2.model_runner import CudaGRModelRunnerV2
+
+    monkeypatch.setenv("VLLM_GR_SLICE_ORDER_CACHE", "1")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    cfg = GRConfig(
+        beam_worker_decision=True,
+        beam_max_width=1,
+        beam_max_decode_steps=2,
+        constraint=ConstraintConfig(mode=ConstraintMode.NONE),
+        deployment=DeploymentOptions(topk_select="flash_sliced", head_slice_min_rows=1),
+    )
+    runner = CudaGRModelRunnerV2.__new__(CudaGRModelRunnerV2)
+    runner.vllm_config = worker_config(
+        cfg,
+        SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            model_config=SimpleNamespace(quantization=None),
+            load_config=SimpleNamespace(),
+            speculative_config=None,
+            lora_config=None,
+        ),
+    )
+    runner._beam_postprocess_workspaces = object()
+    runner.speculator = None
+    runner.reset_encoder_cache = Mock()
+    runner.reset_mm_cache = Mock()
+    runner.model = torch.nn.Module()
+    head = runner.model.lm_head = torch.nn.Linear(
+        8, 32768, bias=False, device="cuda", dtype=torch.bfloat16
+    )
+    head.weight.zero_()
+    head.weight[0, 0] = 1
+    monkeypatch.setattr(hp, "unconstrained_head_weight", lambda _: head.weight)
+    prepare_slice_cache(runner)
+    old_directory = head._gr_slice_cache.directory
+    layout = head._gr_unconstrained_head_layout = (
+        head.weight.T.contiguous(),
+        CUDAEvent(external=True),
+    )
+    device = head.weight.device
+    owner = SimpleNamespace(
+        worker=runner,
+        _head_layout=layout,
+        _head_buffers=_HeadLogits(layout, device),
+        _active_slice_cols=16384,
+        _flash_temperature_ok=True,
+        temperatures=torch.ones(1, device=device),
+    )
+    # Native kernel-format loading copies parameters without processing quant methods.
+    replacement = torch.zeros_like(head.weight)
+    replacement[20000, 0] = 1
+    runner.reload_weights(
+        weights_iterator=iter([("lm_head.weight", replacement)]), is_checkpoint_format=False
+    )
+    assert head._gr_slice_cache.directory != old_directory
+    assert head._gr_unconstrained_head_layout is layout
+    torch.testing.assert_close(layout[0], replacement.T)
+    hidden = torch.ones((1, 8), device=device, dtype=head.weight.dtype)
+    scratch = allocate_mcap_topk_scratch(1, 32768, 1, device, select="flash_sliced")
+    candidates = tuple(
+        torch.empty((1, 1), device=device, dtype=d)
+        for d in (torch.int32, torch.float32, torch.bool)
+    )
+    counts = torch.empty(1, device=device, dtype=torch.int32)
+    for _ in range(2):
+        GPUBeamStageRunner._select_from_hidden_slices(
+            owner, hidden, 1, 1, scratch, candidates, counts, decode_step=0
+        )
+    assert candidates[0].item() == 20000
+    hp.close_head_slice_workspace(runner)
+    restored = SliceOrderCache(head._gr_slice_cache.directory)
+    assert restored.lookup((0, 1, 1, 32768, 16384)) == 1

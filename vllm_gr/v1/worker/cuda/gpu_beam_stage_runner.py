@@ -32,6 +32,7 @@ from vllm_gr.constraints.versioned_table import (
     current_backend,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
+    FLASH_WIDE_MIN_ROWS,
     LOCAL_TILE_SIZE,
 )
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
@@ -47,7 +48,6 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
 from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
 )
-from vllm_gr.ops.sliced_logits import get_vocab_slice
 from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -93,10 +93,11 @@ from vllm_gr.v1.worker.cuda.gr_inputs import (
 from vllm_gr.v1.worker.cuda.head_projection import (
     SLICE_AUTO,
     ProjectionSliceWorkspace,
-    eligible_head,
+    head_slice_order,
     head_slice_plan,
     project_slices,
     projection_accepts,
+    unconstrained_head_weight,
     worker_slice_workspace,
 )
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
@@ -303,19 +304,8 @@ def _get_unconstrained_head_layout(
     worker: Any,
 ) -> tuple[torch.Tensor, torch.Event] | None:
     """Cache a read-only, vocabulary-contiguous head for Decode."""
-    from vllm_gr.models import supports_transposed_head
-
-    settings = deployment_for(getattr(worker, "vllm_config", None))
-    if settings.unconstrained_head_layout != "transposed":
-        return None
-    hf_config = getattr(worker.model_config, "hf_config", None)
-    if not supports_transposed_head(hf_config):
-        return None
-    projection = eligible_head(worker)
-    if projection is None:
-        return None
-    weight, processor = projection
-    if weight.shape[0] != processor.org_vocab_size or get_vocab_slice(processor):
+    weight = unconstrained_head_weight(worker)
+    if weight is None:
         return None
     head = worker.model.lm_head
     # Weight-only reload preserves shape/dtype. Refresh the head-owned cache in
@@ -346,8 +336,11 @@ class _HeadLogits:
         layout: tuple[torch.Tensor, torch.Event] | None,
         device: torch.device,
         workspace: ProjectionSliceWorkspace | None = None,
+        *,
+        wide_logits: torch.Tensor | None = None,
     ) -> None:
         self._layout = layout
+        self._wide_logits = wide_logits
         self._device = device
         self._workspace = workspace if workspace is not None else ProjectionSliceWorkspace(device)
         self.full: torch.Tensor | None = None
@@ -356,11 +349,28 @@ class _HeadLogits:
     def slice(self) -> torch.Tensor | None:
         return self._workspace.tile
 
+    def can_project_wide(self, rows: int) -> bool:
+        shared = self._wide_logits
+        return (
+            shared is not None
+            and self._layout is not None
+            and FLASH_WIDE_MIN_ROWS <= rows <= shared.shape[0]
+            and shared.shape[1] == self._layout[0].shape[1]
+            and shared.dtype == self._layout[0].dtype
+            and shared.device == self._device
+        )
+
     def full_buffer(self, rows: int) -> torch.Tensor | None:
         """``[rows, vocab]`` logits for the monolithic path."""
 
         if self._layout is None or rows <= 0:
             return None
+        if self._wide_logits is not None and self.can_project_wide(rows):
+            # The exclusive Decode owner consumes the projection on the same
+            # stream. Each stats CTA sanitizes only the tile it just loaded.
+            # No other reader needs the raw logits after Top-K.
+            self.release_full()
+            return self._wide_logits[:rows]
         if self.full is None or self.full.shape[0] < rows:
             self.full = torch.empty(
                 (rows, self._layout[0].shape[1]),
@@ -519,6 +529,7 @@ class GPUBeamStageRunner:
         host = getattr(worker, "vllm_config", None)
         self.gr_settings = deployment_for(host)
         self._unit_temperature = True
+        self._flash_temperature_ok = True
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
@@ -537,7 +548,14 @@ class GPUBeamStageRunner:
         self.hidden: torch.Tensor | None = None
         self._hidden_staging: torch.Tensor | None = None
         self._head_buffers = _HeadLogits(
-            self._head_layout, beam.state.device, worker_slice_workspace(worker, beam.state.device)
+            self._head_layout,
+            beam.state.device,
+            worker_slice_workspace(worker, beam.state.device),
+            wide_logits=(
+                beam.workspace.flash_logits
+                if slice_request == SLICE_AUTO and settings.topk_select == "flash_wide"
+                else None
+            ),
         )
         self._head_slice_request = slice_request if self._head_layout is not None else 0
         self._head_slice_min_rows = settings.head_slice_min_rows
@@ -776,6 +794,8 @@ class GPUBeamStageRunner:
         layout = self._head_layout
         if layout is None:
             return 0
+        if self._flash_temperature_ok and self._head_buffers.can_project_wide(rows):
+            return 0
         use_slicing, cols = head_slice_plan(
             rows,
             int(layout[0].shape[1]),
@@ -801,6 +821,8 @@ class GPUBeamStageRunner:
         scratch: UnconstrainedTopKScratch,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         counts: torch.Tensor,
+        *,
+        decode_step: int | None = None,
     ) -> None:
         """Reduce the LM head one vocabulary block at a time.
 
@@ -826,7 +848,14 @@ class GPUBeamStageRunner:
             raise RuntimeError("vocabulary slicing requires a slice logits buffer")
         temperatures = self.temperatures[:rows]
 
-        for start, logits in project_slices(hidden, transposed, buffer):
+        plan = None
+        if decode_step is not None and scratch.select == "flash_sliced":
+            plan = head_slice_order(
+                self.worker.model.lm_head, decode_step, rows, top_k, transposed.shape[1], cols
+            )
+        order = plan.order() if plan is not None else None
+        slices = project_slices(hidden, transposed, buffer, order=order)
+        for index, (start, logits) in enumerate(slices):
             stream_slice(
                 logits,
                 temperatures,
@@ -834,8 +863,12 @@ class GPUBeamStageRunner:
                 scratch,
                 rows,
                 tile_offset=start // LOCAL_TILE_SIZE,
+                first=index == 0,
+                allow_inplace_flash=plan is not None and self._flash_temperature_ok,
             )
         repair_emit(rows, top_k, scratch, *candidates, counts)
+        if plan is not None and order is None:
+            plan.observe(candidates[0], candidates[2])
 
     def _try_transposed_head_logits(self, hidden: torch.Tensor) -> torch.Tensor | None:
         layout = self._head_layout
@@ -867,6 +900,11 @@ class GPUBeamStageRunner:
         execution = self.admit(scheduler_output)
         self._unit_temperature = all(
             entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
+        )
+        # Scaling up preserves the ordering of distinct low-precision
+        # inputs. Leave downscaling and its possible underflow on i64.
+        self._flash_temperature_ok = self._unit_temperature or all(
+            0 <= entry.metadata.beam_params.temperature <= 1 for entry in execution.entries
         )
         worker = self.worker
         worker._current_scheduler_output = scheduler_output
@@ -993,13 +1031,16 @@ class GPUBeamStageRunner:
                         or self.unconstrained_topk_scratch.top_k != layout.candidate_top_k
                         or self.unconstrained_topk_scratch.vocab_size != vocab_size
                     ):
+                        selector = self.gr_settings.topk_select
+                        if selector == "flash_sliced" and self._head_slice_request != SLICE_AUTO:
+                            selector = "i64"
                         self.unconstrained_topk_scratch = allocate_unconstrained_topk_scratch(
                             batch_size=len(self.bindings) * self.beam.state.beam_width,
                             vocab_size=vocab_size,
                             top_k=layout.candidate_top_k,
                             device=device,
                             keep_limit=self.gr_settings.topk_keep,
-                            select=self.gr_settings.topk_select,
+                            select=selector,
                             flash_logits=self.beam.workspace.flash_logits,
                         )
                     if sliced:
@@ -1010,6 +1051,7 @@ class GPUBeamStageRunner:
                             self.unconstrained_topk_scratch,
                             candidates,
                             self.counts[:rows],
+                            decode_step=m.decode_step,
                         )
                     else:
                         unconstrained_topk_out(
@@ -1022,6 +1064,7 @@ class GPUBeamStageRunner:
                             candidates[2],
                             self.counts[:rows],
                             unit_temperature=self._unit_temperature,
+                            allow_scaled_flash=self._flash_temperature_ok,
                         )
                 candidate_batch = BeamCandidateBatch(layout, *candidates)
                 if self.dynamic is not None:

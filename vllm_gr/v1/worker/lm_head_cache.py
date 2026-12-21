@@ -9,6 +9,17 @@ import torch
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 
+def invalidate_slice_orders(head: Any) -> None:
+    """Detach both learned and restored orders before serving changed weights."""
+    orders = getattr(head, "_gr_slice_orders", None)
+    if orders is not None:
+        orders.clear()
+    cache = getattr(head, "_gr_slice_cache", None)
+    if cache is not None:
+        head._gr_slice_cache = None
+        cache.drain()
+
+
 def _refresh_head_cache(head: Any, loaded_layer: Any) -> None:
     # A tied head may not be processed at all during native layerwise reload.
     # Its shared original Parameter is also still old until the loader copies
@@ -26,6 +37,7 @@ def _refresh_head_cache(head: Any, loaded_layer: Any) -> None:
             weight, ready = head._gr_unconstrained_head_layout
             weight.copy_(loaded_layer.weight.detach().T)
             ready.record(torch.cuda.current_stream(weight.device))
+        invalidate_slice_orders(head)
 
 
 def install_lm_head_cache_reload_hooks(model: Any) -> None:

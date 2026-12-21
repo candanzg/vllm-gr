@@ -264,14 +264,115 @@ The final score normalization covers the entire vocabulary.
 | `gr.topk_select: i64` | Default full 64-bit score and token-ID ordering keys. Use as the first reference for candidate quality and performance. |
 | `gr.topk_select: i32` | Short keys for local selection. Keys can collide near the cutoff and require extra boundary evidence and repair. Test independently with actual scores and K. Check the same logits against the reference before using this path. |
 | `gr.topk_select: flash` | Opt-in FlashInfer Top-K for eligible unsliced CUDA logits. Reserves a worker-shared logits buffer and computes normalization over the full vocabulary. Compare it on eligible small row counts and validate output. |
+| `gr.topk_select: flash_wide` | Opt-in FlashInfer Top-K for 1,024 to 2,048 rows of BF16 or FP16 Decode logits without catalog constraints. Uses full projection instead of automatic slicing when the shared buffer covers the batch. |
+| `gr.topk_select: flash_sliced` | Keep automatic vocabulary slicing and use the first slice to establish a per-row score cutoff. Eligible calls use FlashInfer on that slice. No full-vocabulary FlashInfer buffer is reserved. |
 
-Flash selection requires a compatible FilteredTopK implementation, at most 256
-rows within the reserved geometry, and temperatures of 0 or 1. Single-row
+The `flash` selector requires a compatible FilteredTopK implementation, at most
+256 rows within the reserved geometry, and temperatures of 0 or 1. Single-row
 calls with K below 1024 retain the regular selector. The hardware probe checks
-at least 128 KiB of shared memory per SM. Ineligible calls fall back to `i64`; for
-example, L20 lacks the required capacity. Forced positive head-slice widths
-disable the Flash buffer reservation. Record actual dispatch and include the
-reserved buffer in memory measurements.
+at least 128 KiB of shared memory per SM. Ineligible calls fall back to `i64`.
+For example, L20 lacks the required capacity. Forced positive head-slice widths
+disable the Flash buffer reservation. A `head_dtype` override that differs from
+the model dtype also disables the reservation for `flash` and `flash_wide`,
+because runtime selection rejects logits whose dtype differs from the buffer.
+Record actual dispatch and include the reserved buffer in memory measurements.
+
+The `flash_wide` selector requires temperatures in [0, 1], a compatible
+FilteredTopK implementation, and a worker-shared buffer of at most 768 MiB.
+For a 176,384-token vocabulary and 2,048 rows the reservation is 689 MiB. With
+`head_slice: auto` the eligible transposed head projects directly into this
+buffer. The selector sanitizes logits in place, computes normalization
+statistics over each full row and runs deterministic Top-K in the logits
+dtype. It calculates FP32 log probabilities only for selected candidates.
+A native head needs its own logits in addition to this reservation.
+At load time the worker sizes this buffer from the prompt counts admitted by
+`gr.beam_batch_sizes` within the scheduler limit and from the Decode input
+widths requests can select, capped by the 768 MiB budget. With the default
+`[1, 2, 4]` prompt counts, beam width 128 reserves none and beam width 256
+reserves 1,024 rows. Request width schedules can select any Decode input width
+up to `gr.beam_max_width`, so the reservation covers the widest reachable
+shape. Prefill-only workers and forced positive slice widths disable the
+reservation. Ineligible batches keep the original projection policy and
+`i64` selection. The default selector remains `i64`.
+
+For unconstrained CUDA Decode with `head_slice: auto`, use `flash_sliced` to
+keep the slice memory budget. Forced slice widths, `head_slice: 0`, Prefill
+and unsliced calls retain `i64` selection.
+
+With `flash_sliced`, an eligible worker restores the slice order at model
+load. The worker evaluates automatic slicing for every Decode shape reachable
+from the exact prompt counts in `gr.beam_batch_sizes` within the scheduler
+limit and from the supported Decode input widths. Eager execution admits the
+same exact prompt counts. If none of those shapes can use automatic slicing,
+it skips the model hash and cache lookup. The first request can use an
+existing hint immediately. CUDA graph capture does not collect calibration
+data. On a miss, the worker counts valid candidates by slice in the first
+two inference batches for each Decode step, projection row count, K,
+vocabulary size and slice width.
+Warmup requests and health checks that run inference count toward these
+batches. The worker copies only the two histograms to the host asynchronously.
+The first two batches can take longer because they still use ascending
+order. Measure startup and steady state separately.
+
+If the same slice contains at least `max(K, 1024)`
+columns and holds more than half the valid candidates in both batches, the
+worker processes it first and visits the others in descending token-ID
+order. It uses ascending order while waiting for both histograms or if no
+slice qualifies. Each LM head keeps up to 64 recently used plans, each with
+at most two pending histograms and CUDA events. Eviction saves a ready
+decision if persistence is enabled and drops unfinished samples without
+waiting for the GPU. An evicted shape may need to calibrate again.
+
+The worker hashes the actual loaded parameters, including the backbone,
+using BLAKE3 at load and after a native weight update. This requires one
+read of the weights in chunks of up to 16 MiB and adds startup work.
+Persistence is skipped with a log message when a parameter is on the meta
+device, is non-contiguous, or when the parameters exceed 8 GiB, leaving
+in-memory calibration. Set `VLLM_GR_SLICE_ORDER_CACHE=0` to disable the
+cache and the weight hash.
+Reload drops outstanding calibration samples and old in-memory orders.
+The worker refreshes existing projection buffers in place before rebinding
+the cache, including when kernel-format weights are copied directly.
+Different parameter contents select a different cache directory even if
+the checkpoint path stays the same. Returning to identical weights can
+reuse their earlier hints.
+
+The cache lives under `$XDG_CACHE_HOME/vllm_gr/slice_orders/v1` or
+`~/.cache/vllm_gr/slice_orders/v1`. Each file contains only a preferred
+slice index or the ascending-order decision. The worker reconstructs the
+complete scan and writes new decisions atomically in the background.
+Hint files follow the process umask, and digest directories older than
+30 days are removed. Missing, invalid or unreadable hints fall back to
+calibration. Unwritable storage or unsupported parameter layouts still
+allow in-memory learning.
+Use separate cache roots for different traffic distributions, or remove
+the hints while stopped to recalibrate. Changing the traffic mix alone
+does not invalidate the cache. This behavior is independent of JIT warmup.
+
+At model load, the worker probes FilteredTopK for eligible sliced shapes
+even when hint persistence is disabled. A request's `per_parent_beam_widths`
+can raise K above the configured candidate width, up to the stage's retained
+width. The worker probes if the scalar K is 128 or 256 or if a per-parent
+override can reach 128. Larger unsupported scalar values alone do not
+trigger a probe. The workspace keeps its configured size.
+
+On compatible devices, the first slice uses FlashInfer for BF16 or FP16
+logits with more than 256 rows, K of 128 or 256 and temperatures in [0, 1].
+Each row's current Kth score bounds later selection. Only tiles with a
+strictly lower maximum can skip selection. Ties still participate in token-ID
+ordering and all tiles contribute to normalization.
+
+Both modes rank the original sanitized logits. For a temperature such
+as 0.6, dividing before storing the BF16 or FP16 ranking keys can turn
+distinct logits into ties. The normalization scan and the selected scores
+use FP32 temperature scaling. Zero retains the existing behavior of one.
+If any request has temperature above one, the batch keeps the i64 selector
+for the full vocabulary or the first slice. The `flash` mode for small
+batches still requires temperatures of zero or one.
+
+Measure both modes on representative requests. Full projection avoids repeated
+merges. Slicing can save memory and skip more work when the highest scores
+cluster in one slice. Neither mode guarantees lower latency across workloads.
 
 See the [selection implementation](../../vllm_gr/ops/cuda/unconstrained_topk_mcap.py)
 and [postprocess workspace](../../vllm_gr/v1/worker/cuda/gpu_postprocess_workspace.py).

@@ -341,6 +341,7 @@ class _HeadLogits:
     ) -> None:
         self._layout = layout
         self._wide_logits = wide_logits
+        self.adaptive: AdaptiveHead | None = None
         self._device = device
         self._workspace = workspace if workspace is not None else ProjectionSliceWorkspace(device)
         self.full: torch.Tensor | None = None
@@ -365,6 +366,8 @@ class _HeadLogits:
 
         if self._layout is None or rows <= 0:
             return None
+        if self.adaptive is not None:
+            return self.adaptive.buffer(rows, self._layout[0].shape[1])
         if self._wide_logits is not None and self.can_project_wide(rows):
             # The exclusive Decode owner consumes the projection on the same
             # stream. Each stats CTA sanitizes only the tile it just loaded.
@@ -384,6 +387,8 @@ class _HeadLogits:
 
         if self._layout is None or rows <= 0 or cols <= 0:
             return None
+        if self.adaptive is not None:
+            return self.adaptive.buffer(rows, cols)
         return self._workspace.acquire_tile(rows, cols, self._layout[0].dtype)
 
     def release_full(self) -> None:
@@ -396,6 +401,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.v1.worker.cuda.adaptive_head import AdaptiveHead
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -535,7 +541,9 @@ class GPUBeamStageRunner:
         slice_request = 0
         if backend is None and self.hooks.supports_transposed_head:
             slice_request = (
-                SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
+                SLICE_AUTO
+                if settings.head_slice in ("auto", "adaptive")
+                else cast(int, settings.head_slice)
             )
         # The transposed copy is only consumed by the opt-in sliced-head path.
         # Gate before creating it: the worker cache retains this allocation.
@@ -558,8 +566,13 @@ class GPUBeamStageRunner:
             ),
         )
         self._head_slice_request = slice_request if self._head_layout is not None else 0
+        plan = getattr(beam.workspace, "adaptive_head", None)
+        if plan is not None and self._head_layout is not None:
+            if plan.weight_t is not self._head_layout[0]:
+                raise RuntimeError("adaptive Decode head was not prepared for this model")
+            self._head_buffers.adaptive = plan
         self._head_slice_min_rows = settings.head_slice_min_rows
-        self._head_slice_max_bytes = int(settings.head_slice_max_mb * 2**20)
+        self._head_slice_max_bytes = settings.head_slice_budget_bytes
         self._active_slice_cols = 0
         self.input_ids: torch.Tensor
         self.positions: torch.Tensor
@@ -796,6 +809,11 @@ class GPUBeamStageRunner:
             return 0
         if self._flash_temperature_ok and self._head_buffers.can_project_wide(rows):
             return 0
+        if self._head_buffers.adaptive is not None:
+            cols = self._head_buffers.adaptive.widths.get(rows)
+            if cols is None:
+                raise RuntimeError(f"adaptive Decode did not prewarm {rows} rows")
+            return int(cols)
         use_slicing, cols = head_slice_plan(
             rows,
             int(layout[0].shape[1]),
@@ -810,6 +828,9 @@ class GPUBeamStageRunner:
         logits = self._try_transposed_head_logits(hidden)
         if logits is not None:
             return logits
+        if self._head_buffers.adaptive is not None:
+            # A native full projection here would bypass the startup budget.
+            raise RuntimeError("hidden states are incompatible with the adaptive Decode head")
         with gr_vocab_slice():
             return self.worker.model.compute_logits(hidden)
 

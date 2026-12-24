@@ -86,7 +86,7 @@ class DeploymentOptions:
     npu_stage_lm_head: bool = True
     head_slice: int | str = "auto"
     head_slice_min_rows: int = 1024
-    head_slice_max_mb: float = 128
+    head_slice_max_mb: float | str = "auto"
     unconstrained_head_layout: str | None = "transposed"
     topk_keep: int = 8
     topk_select: str = "i64"
@@ -95,6 +95,12 @@ class DeploymentOptions:
     prefix_calibration: bool = True
     prefix_calibration_path: str | None = None
     trie_retention_seconds: float = 60
+
+    @property
+    def head_slice_budget_bytes(self) -> int:
+        """Preserve the 128 MiB target outside profiled adaptive Decode."""
+        mb = self.head_slice_max_mb
+        return int((128 if mb == "auto" else float(mb)) * 2**20)
 
     @classmethod
     def from_mapping(cls, data: Mapping) -> DeploymentOptions:
@@ -159,12 +165,16 @@ class DeploymentOptions:
         ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
-        if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):
-            raise ValueError("gr.head_slice requires auto or a nonnegative integer")
+        if self.head_slice not in ("auto", "adaptive") and (
+            type(self.head_slice) is not int or self.head_slice < 0
+        ):
+            raise ValueError("gr.head_slice requires auto, adaptive or a nonnegative integer")
         if type(self.head_slice_min_rows) is not int or self.head_slice_min_rows < 0:
             raise ValueError("gr.head_slice_min_rows requires a nonnegative integer")
         for name in ("head_slice_max_mb", "trie_retention_seconds", "prefix_min_chain_us"):
             value = getattr(self, name)
+            if name == "head_slice_max_mb" and value == "auto":
+                continue
             if type(value) not in (float, int) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"gr.{name} requires a finite nonnegative number")
         if self.prefix_policy not in (
@@ -543,6 +553,17 @@ class GRConfig:
                 )
         constraint = self.constraint
         unconstrained = constraint is not None and constraint.mode is ConstraintMode.NONE
+        if self.deployment.head_slice == "adaptive" and (
+            not unconstrained
+            or self.beam_sid_stage_vocab
+            or self.deployment.topk_select != "i64"
+            or self.deployment.unconstrained_head_layout != "transposed"
+            or self.deployment.head_slice_max_mb == 0
+        ):
+            raise ValueError(
+                "gr.head_slice=adaptive requires constraint_mode=none, no SID stage vocab, "
+                "topk_select=i64, transposed head layout and head_slice_max_mb=auto or positive"
+            )
         if self.beam_sid_stage_vocab and (
             not unconstrained
             or self.beam_worker_decision is not True

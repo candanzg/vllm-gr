@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """CUDA GR Worker using the native device and workspace lifecycle."""
 
+import torch
 from vllm.v1.worker.gpu_worker import Worker
 
 from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
@@ -31,3 +32,20 @@ class CudaGRWorker(Worker):
         from .v2.model_runner import CudaGRModelRunnerV2
 
         return CudaGRModelRunnerV2(self.vllm_config, self.device)
+
+    @torch.inference_mode()
+    def determine_available_memory(self) -> int:
+        available = super().determine_available_memory()
+        if (
+            self.cache_config.kv_cache_memory_bytes is not None
+            or self.cache_config.num_gpu_blocks_override is not None
+        ):
+            return int(available)
+        from vllm_gr.v1.worker.cuda.adaptive_head import reserve_profiled_head
+
+        reserved = reserve_profiled_head(self.model_runner, available)
+        if reserved:
+            self.model_runner.model_memory_usage += reserved
+            self.total_consumed += reserved
+            self.available_kv_cache_memory_bytes -= reserved
+        return int(available - reserved)

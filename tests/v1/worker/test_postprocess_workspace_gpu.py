@@ -20,6 +20,110 @@ from vllm_gr.v1.worker.cuda import gpu_postprocess_workspace as workspace_suppor
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+def test_profiled_logits_budget_limits_incremental_memory() -> None:
+    from vllm_gr.v1.worker.cuda.adaptive_head import profiled_logits_budget
+
+    mib = 2**20
+    shape = (4096, 176384, 2)
+    assert profiled_logits_budget(90 * 2**30, 0, 689 * mib, *shape) == 1378 * mib
+    assert profiled_logits_budget(20 * 2**30, 0, 689 * mib, *shape) == 335 * mib
+    assert profiled_logits_budget(20000 * mib, 19183 * mib, 689 * mib, *shape) == 128 * mib
+    assert profiled_logits_budget(20000 * mib, 19184 * mib, 689 * mib, *shape) == 0
+    assert profiled_logits_budget(20000 * mib, 21000 * mib, 0, *shape) == 0
+
+
+def test_default_profiled_head_respects_capacity_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.v1.worker.cuda import adaptive_head, gpu_beam_stage_runner
+
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    weight = torch.empty((176384, 2048), dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(adaptive_head, "unconstrained_head_weight", lambda _: weight)
+    monkeypatch.setattr(
+        gpu_beam_stage_runner, "_get_unconstrained_head_layout", lambda _: (weight.T, None)
+    )
+    monkeypatch.setattr(adaptive_head, "calibrate", lambda plan, rows, *_: plan.widths[rows])
+    pool = workspace_support.BeamPostprocessWorkspacePool()
+    workspace = SimpleNamespace(
+        key=workspace_support.BeamPostprocessWorkspaceKey(1024, 1024, weight.dtype),
+        max_batch=8,
+        adaptive_head=None,
+    )
+    pool.add(workspace)
+    mib = 2**20
+    for other in (
+        {"topk_select": "flash_sliced"},
+        {"head_slice": 0},
+        {"head_slice": 16384},
+        {"head_slice_max_mb": 128},
+        {"constrained": True},
+        {"max_decode_steps": 1},
+    ):
+        opts: dict[str, Any] = {"topk_select": "i64", **other}
+        runner = _flash_runner(beam_width=1024, **opts)
+        runner._beam_postprocess_workspaces = pool
+        assert adaptive_head.reserve_profiled_head(runner, 90000 * mib) == 0
+    runner = _flash_runner(beam_width=1024, topk_select="i64")
+    runner._beam_postprocess_workspaces = pool
+    runner.model = SimpleNamespace(lm_head=SimpleNamespace())
+    layer = SimpleNamespace(max_memory_usage_bytes=lambda _: 1024 * mib)
+    runner.get_kv_cache_layer_configs = lambda: {"attention": layer}
+    assert adaptive_head.reserve_profiled_head(runner, 4096 * mib) == 0
+    assert workspace.adaptive_head is None
+    assert adaptive_head.reserve_profiled_head(runner, 90000 * mib) == (1378 + 689) * mib
+    plan = pool.require(workspace.key).adaptive_head
+    assert plan is not None and plan.widths[4096] == 0
+    assert adaptive_head.reserve_profiled_head(runner, 90000 * mib) == 0
+
+
+def test_adaptive_head_projection_budget() -> None:
+    from vllm_gr.v1.worker.cuda.adaptive_head import projection_width
+
+    vocab = 176384
+    for mib, cols in [(128, 16384), (256, 32768), (512, 65536), (768, 98304), (1024, 131072)]:
+        assert projection_width(4096, vocab, mib * 2**19, 8) == cols
+    assert projection_width(4096, vocab, 4096 * vocab, 8) == 0
+    assert projection_width(4096, vocab, 4096 * vocab - 1, 8) == 131072
+    assert projection_width(1024, vocab, 512 * 2**19, 8) == 0
+    assert projection_width(4096, vocab, 512 * 2**19, 256) == 32768
+    with pytest.raises(ValueError, match="too small"):
+        projection_width(4096, vocab, 4096 * 16384 - 1, 8)
+
+
+def test_adaptive_head_plans_admitted_rows_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.worker import gr_context as _gr_context
+    from vllm_gr.v1.worker.cuda import adaptive_head, gpu_beam_stage_runner
+
+    runner = _flash_runner(
+        beam_width=1024,
+        topk_select="i64",
+        head_slice="adaptive",
+        head_slice_max_mb=512,
+        beam_batch_sizes=(1, 4, 8),
+        max_num_seqs=4,
+    )
+    weight = torch.empty((16, 176384), dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(
+        gpu_beam_stage_runner, "_get_unconstrained_head_layout", lambda _: (weight, None)
+    )
+    measure = Mock(side_effect=lambda plan, rows, *_: plan.widths[rows])
+    monkeypatch.setattr(adaptive_head, "calibrate", measure)
+    config = _gr_context._get_gr_config(runner)
+    workspace = SimpleNamespace(
+        max_batch=8, key=workspace_support.BeamPostprocessWorkspaceKey(1024, 1024, weight.dtype)
+    )
+    plan = adaptive_head.prepare_adaptive_head(runner, config, workspace)
+    assert plan is not None
+    assert plan.widths[1024] == 0 and plan.widths[4096] == 65536
+    assert plan.widths[4092] == 65536 and 8192 not in plan.widths
+    assert plan.logits.numel() * plan.logits.element_size() == 512 * 2**20
+    assert measure.call_count == 2
+    assert all(r * (c or 176384) <= plan.logits.numel() for r, c in plan.widths.items())
+    with pytest.raises(ValueError, match="constraint_mode=none"):
+        _flash_runner(constrained=True, topk_select="i64", head_slice="adaptive")
+
+
 # ---------------------------------------------------------------------------
 # Persistent postprocess workspace load hook
 # ---------------------------------------------------------------------------

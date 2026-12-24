@@ -69,7 +69,7 @@ class StreamingConstrainedHead:
             return None
         logits_dtype = processor.head_dtype or weight.dtype
         itemsize = logits_dtype.itemsize
-        max_bytes = int(settings.head_slice_max_mb * 2**20)
+        max_bytes = settings.head_slice_budget_bytes
         sliced, cols = head_slice_plan(
             rows,
             size,

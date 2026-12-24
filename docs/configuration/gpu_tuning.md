@@ -191,9 +191,9 @@ traffic at the expense of extra GEMMs and kernel launches.
 | Setting | Principle and tuning guidance |
 | --- | --- |
 | `gr.unconstrained_head_layout` | `transposed` (default) caches a contiguous transposed LM head weight for full and sliced Decode projections. The current path requires compatible unquantized Qwen3 with contiguous FP16/BF16 weights, TP=PP=1 and no LoRA, among other eligibility checks. `null` uses the model's original layout. On models without this optimization, verify the native projection. |
-| `gr.head_slice` | `auto` (default) selects eligible Decode slicing by row count. A positive integer requests a width and bypasses the automatic row threshold; the planner aligns and clamps it. `0` disables tiling and keeps the native projection, including the existing catalog window in table mode. Prefill is unaffected. To isolate unconstrained slicing while retaining its transposed weight path, use `auto` and raise the threshold for the full-projection control. |
+| `gr.head_slice` | `auto` (default) uses the profiled plan when eligible. Set `adaptive` with a positive numeric budget to calibrate with a manual ceiling. A positive integer requests an aligned, clamped width and bypasses the automatic row threshold. `0` disables tiling and uses native projection. Prefill is unaffected. |
 | `gr.head_slice_min_rows` | Default 1024; a nonnegative minimum actual R for automatic slicing. Determine the point at which slicing is beneficial from measured workload shapes. For a full-projection reference, set it above the largest admitted R. |
-| `gr.head_slice_max_mb` | Default 128 MiB. Target budget for the slice workspace; 0 disables budget-based width reduction. Table mode also budgets candidate logits and normalization statistics. This is not a full-engine memory limit. |
+| `gr.head_slice_max_mb` | Default `auto` uses [profiled memory](#calibrate-unconstrained-decode-at-startup) for eligible CUDA i64 Decode and the previous 128 MiB target elsewhere. A number sets the target in MiB. Outside `adaptive`, 0 disables budget-based shrinking. Table mode also budgets candidate logits and normalization statistics. |
 
 See the [CUDA stage runner](../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py)
 and [V2 Prefill projection](../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py)
@@ -209,7 +209,7 @@ LM head FLOPs     ~ 2 * R * H * V
 Transposed weight bytes = H * V * bytes_per_weight
 ```
 
-The shared automatic planner starts by rounding `floor(V / 6)` up to the
+The legacy automatic planner starts by rounding `floor(V / 6)` up to the
 reducer alignment: 1,024 columns for MCAP and 2,048 for table mode. It limits
 automatic widths to 16,384 through 32,768 columns, then can reduce the width to
 fit the budget down to the minimum tile. Table mode can request a smaller
@@ -233,6 +233,67 @@ admitted workload or adjust the other memory allocations. Account for the LM hea
 model weights, KV, CUDA Graph private pools, Top-K scratch, and allocator
 reservations. Record allocated and reserved memory without adding them as
 independent costs, and leave headroom for workload variation.
+
+### Calibrate unconstrained Decode at startup
+
+Unconstrained CUDA i64 Decode with an eligible transposed head now calibrates
+by default. Both `gr.head_slice` and `gr.head_slice_max_mb` default to `auto`.
+The worker uses the KV budget returned by native memory profiling. It keeps
+at least 95% of that budget and enough bytes for the largest admitted batch
+at the configured context length. The formula below bounds incremental
+resident storage before final KV sizing. Actual KV capacity also depends
+on block alignment and the engine's subsequent warmup.
+
+```text
+KV floor = largest admitted batch * sum(per-layer maximum KV bytes per request)
+Allowance = min(profiled KV bytes / 20, profiled KV bytes - KV floor)
+Logits ceiling = min(allowance - new transposed weight bytes, full logits bytes)
+```
+
+The worker retains the previous policy if manual KV bytes or a fixed block
+count bypass profiling, the head is ineligible, all batches fall below
+`head_slice_min_rows`, or the minimum legal projection cannot fit. Other
+selectors, constrained search and non-CUDA backends retain their existing
+behavior. To reproduce the previous heuristic, set `head_slice: auto` and
+`head_slice_max_mb: 128`.
+
+To calibrate under a manually chosen ceiling instead, use:
+
+```yaml
+gr:
+  constraint_mode: none
+  topk_select: i64
+  head_slice: adaptive
+  head_slice_max_mb: 512
+```
+
+In `adaptive` mode a positive MiB value limits
+one shared logits buffer. The worker accounts for that buffer and the
+transposed head before KV sizing. Budget separately for Top-K scratch,
+graphs and temporary calibration allocations. Table and SID stage
+vocabularies are incompatible with explicit `adaptive` mode.
+
+For each admitted Decode row count, try full projection first. Otherwise
+round the available columns down to a multiple of 1,024. Wider slices are
+limited to 1,024 retained local keys per merge, with the existing 32-tile
+limit preserved for larger retention settings. Startup rejects manual adaptive budgets
+that cannot hold the minimum 16,384-column slice when full projection does
+not fit. For BF16 and 176,384 tokens, 512 MiB permits full projection at
+1,024 rows and three slices at 4,096 rows with the default retention.
+
+For each admitted batch at maximum width, the worker compares the proposed
+geometry with the previous heuristic when both fit and differ. The reference
+uses 128 MiB for automatic budgeting or the same user ceiling for manual
+calibration. It uses seeded synthetic hidden states, actual weights and the
+configured candidate capacity. It checks candidate IDs, scores, masks and
+counts before timing projection through candidate emission. The reference
+wins on a mismatch or when the median of four device timings improves by
+at most 2%. Other row counts use the capacity calculation. The worker logs
+the chosen width and reuses the plan without timing requests.
+
+Verify Recall, startup time, KV capacity and steady-state latency on your
+own inputs. Calibration is a local comparison and cannot certify rankings
+on real requests. Recreate the worker to recalibrate after weight updates.
 
 ### Choose full projection or slicing
 

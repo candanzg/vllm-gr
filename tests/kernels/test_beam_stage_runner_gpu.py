@@ -972,6 +972,37 @@ def test_transposed_head_gemm_only_when_slicing_is_requested():
     assert tuple(logits.shape) == (rows, vocab_size)
 
 
+@pytest.mark.gpu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("cols", [0, 65536])  # type: ignore[misc]
+def test_adaptive_projection_shares_storage_and_calibrates(cols: int) -> None:
+    from vllm_gr.v1.worker.cuda.adaptive_head import AdaptiveHead, calibrate
+
+    rows, vocab = 4, 67072
+    weight = torch.randn((32, vocab), dtype=torch.bfloat16, device="cuda")
+    plan = AdaptiveHead(weight, weight.new_empty(rows * (cols or vocab)), {rows: cols})
+    buffers = _HeadLogits((weight, CUDAEvent()), weight.device)
+    buffers.adaptive = plan
+    owner = SimpleNamespace(
+        _head_layout=(weight, None), _head_buffers=buffers, _flash_temperature_ok=False
+    )
+    assert GPUBeamStageRunner.head_slice_cols(owner, rows) == cols
+    with pytest.raises(RuntimeError, match="did not prewarm"):
+        GPUBeamStageRunner.head_slice_cols(owner, rows + 1)
+    owner._try_transposed_head_logits = lambda _: None
+    with pytest.raises(RuntimeError, match="incompatible"):
+        GPUBeamStageRunner._decode_logits(owner, weight)
+    full = buffers.full_buffer(1)
+    sliced = buffers.slice_buffer(rows, 65536)
+    assert full is not None and sliced is not None
+    assert full.data_ptr() == sliced.data_ptr() == plan.logits.data_ptr()
+    assert buffers.full is None and buffers.slice is None
+    assert calibrate(plan, rows, 32, 8, 16384) in (cols, 16384)
+    with patch.object(torch, "equal", return_value=False), patch.object(torch, "Event") as event:
+        assert calibrate(plan, rows, 32, 8, 16384) == 16384
+        event.assert_not_called()
+
+
 @pytest.mark.parametrize("top_k", [3, 32])
 def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, top_k):
     from vllm_gr.ops.cuda.unconstrained_topk_mcap import (

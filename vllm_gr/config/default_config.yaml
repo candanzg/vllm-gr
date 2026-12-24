@@ -88,9 +88,11 @@ gr:
   unconstrained_head_layout: transposed    # Cache a transposed LM head using extra weight memory; null: original layout.
                                            # Unconstrained, unquantized FP16/BF16 Qwen3 only; TP=PP=1 and no LoRA.
   head_slice: auto                         # CUDA Beam: auto by row count; 0 disables; positive requests a tile width.
+                                           # adaptive: calibrate with an explicit positive logits budget.
                                            # Tile sizes are aligned to the selected reducer's granularity.
   head_slice_min_rows: 1024                # Minimum logits rows for automatic slicing; nonnegative.
-  head_slice_max_mb: 128                   # Slice budget in MiB; 0 disables budget-based shrinking.
+  head_slice_max_mb: auto                  # Profile eligible CUDA i64 Decode. Other paths retain the 128 MiB target.
+                                           # A number sets the MiB budget. 0 disables shrinking outside adaptive.
                                            # Constrained slicing also budgets candidate and normalization storage.
   topk_keep: 8                             # Local candidates per vocabulary block in CUDA unconstrained Top-K; 1..256.
                                            # Smaller values reduce merging; exact repair preserves the requested result count.

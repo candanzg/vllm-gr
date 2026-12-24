@@ -16,6 +16,7 @@ from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
 if TYPE_CHECKING:
     from vllm_gr.ops.cuda.beam_radix_topk import BeamRadixScratch
     from vllm_gr.ops.cuda.beam_state import BeamStateScratch
+    from vllm_gr.v1.worker.cuda.adaptive_head import AdaptiveHead
     from vllm_gr.v1.worker.cuda.beam_radix_selection_graph import (
         BeamRadixSelectionGraph,
     )
@@ -97,6 +98,7 @@ class BeamPostprocessWorkspace:
     # sizing already counts it. None for non-Flash selectors, unsupported
     # devices or ineligible batch geometries.
     flash_logits: torch.Tensor | None = None
+    adaptive_head: AdaptiveHead | None = None
 
     # Request-local selection runs serially on the owning stream. Each graph
     # binds one input row while sharing the same output scratch.
@@ -204,6 +206,8 @@ class BeamPostprocessWorkspace:
             tensors += self.state_scratch.device_tensors()
         if self.flash_logits is not None:
             tensors += (self.flash_logits,)
+        if self.adaptive_head is not None:
+            tensors += (self.adaptive_head.logits, self.adaptive_head.weight_t)
         if self.radix_scratch is not None:
             tensors += self.radix_scratch.device_tensors()
         return tensors
@@ -364,6 +368,14 @@ def initialize_beam_postprocess_workspaces(
         flash_logits_vocab_size=flash_vocab_size,
         enable_radix_topk=enable_radix_topk,
     )
+    if (
+        deployment.head_slice == "adaptive"
+        and deployment.head_slice_max_mb != "auto"
+        and gr_cfg.beam_max_decode_steps > 1
+    ):
+        from vllm_gr.v1.worker.cuda.adaptive_head import prepare_adaptive_head
+
+        workspace.adaptive_head = prepare_adaptive_head(runner, gr_cfg, workspace)
     pool = BeamPostprocessWorkspacePool()
     pool.add(workspace)
     runner._beam_postprocess_workspaces = pool

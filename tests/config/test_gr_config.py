@@ -420,9 +420,13 @@ def test_common_prefill_grid_and_head_defaults_round_trip() -> None:
     config = load_gr_config(overrides={"constraint_mode": "none"})
     assert config.deployment.prefill_token_buckets == tuple(range(128, 8193, 128))
     assert config.deployment.head_slice == "auto"
+    assert config.deployment.head_slice_max_mb == "auto"
+    assert config.deployment.head_slice_budget_bytes == 128 * 2**20
     assert config.deployment.unconstrained_head_layout == "transposed"
     for overrides in (
+        {"prefill_token_buckets": None, "head_slice": "adaptive", "head_slice_max_mb": "auto"},
         {"prefill_token_buckets": [64, 320], "head_slice": 16384},
+        {"prefill_token_buckets": None, "head_slice": "adaptive", "head_slice_max_mb": 512},
         {"prefill_token_buckets": None, "head_slice": 0, "unconstrained_head_layout": None},
     ):
         custom = load_gr_config(overrides={"constraint_mode": "none", **overrides})
@@ -430,6 +434,32 @@ def test_common_prefill_grid_and_head_defaults_round_trip() -> None:
         buckets = cast(list[int] | None, overrides["prefill_token_buckets"])
         assert custom.deployment.prefill_token_buckets == (tuple(buckets) if buckets else None)
         assert custom.deployment.head_slice == overrides["head_slice"]
+
+
+def test_auto_head_budget_respects_explicit_numeric_override(tmp_path: Path) -> None:
+    path = tmp_path / "head.yaml"
+    path.write_text("gr:\n  head_slice_max_mb: 256\n")
+    assert load_gr_config(path).deployment.head_slice_budget_bytes == 256 * 2**20
+    for value in ("auto", 0, 512.5):
+        config = load_gr_config(path, overrides={"head_slice_max_mb": value})
+        assert config.deployment.head_slice_max_mb == value
+        assert gr_config_from_mapping(gr_config_to_mapping(config)) == config
+    for invalid in (False, -1, "512", "unknown", float("inf")):
+        with pytest.raises(ValueError, match="head_slice_max_mb"):
+            load_gr_config(path, overrides={"head_slice_max_mb": invalid})
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"head_slice_max_mb": 0},
+        {"topk_select": "flash"},
+        {"unconstrained_head_layout": None},
+    ],
+)  # type: ignore[misc]
+def test_adaptive_head_requires_unconstrained_i64(invalid: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="head_slice=adaptive"):
+        load_gr_config(overrides={"constraint_mode": "none", "head_slice": "adaptive", **invalid})
 
 
 def test_topk_selection_config_round_trip(tmp_path: Path) -> None:

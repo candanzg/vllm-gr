@@ -192,7 +192,7 @@ def prepare_slice_cache(runner: Any) -> None:
     widths = decode_input_widths(cfg)
     reachable_rows = {batch * width for batch in batch_sizes for width in widths}
     min_rows = settings.head_slice_min_rows
-    max_bytes = int(settings.head_slice_max_mb * 2**20)
+    max_bytes = settings.head_slice_budget_bytes
     sliced_rows = [
         rows
         for rows in reachable_rows

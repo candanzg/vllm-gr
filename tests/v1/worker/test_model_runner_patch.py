@@ -12,6 +12,34 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA native classes required")  # type: ignore[misc]
+def test_profiled_head_reduces_only_automatic_kv_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_gr.v1.worker.cuda import adaptive_head
+    from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
+
+    reserve = Mock(return_value=50)
+    monkeypatch.setattr(Worker, "determine_available_memory", lambda _: 1000)
+    monkeypatch.setattr(adaptive_head, "reserve_profiled_head", reserve)
+    worker = object.__new__(CudaGRWorker)
+    worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=1000, num_gpu_blocks_override=None)
+    worker.model_runner = SimpleNamespace(model_memory_usage=100)
+    worker.available_kv_cache_memory_bytes = 1000
+    worker.total_consumed = 200
+    assert worker.determine_available_memory() == 1000
+    worker.cache_config.kv_cache_memory_bytes = None
+    worker.cache_config.num_gpu_blocks_override = 8
+    assert worker.determine_available_memory() == 1000
+    reserve.assert_not_called()
+    worker.cache_config.num_gpu_blocks_override = None
+    assert worker.determine_available_memory() == 950
+    reserve.assert_called_once_with(worker.model_runner, 1000)
+    assert worker.model_runner.model_memory_usage == 150
+    assert worker.available_kv_cache_memory_bytes == 950
+    assert worker.total_consumed == 250
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA native classes required")  # type: ignore[misc]
 def test_cuda_worker_reuses_native_device_init_and_prefill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

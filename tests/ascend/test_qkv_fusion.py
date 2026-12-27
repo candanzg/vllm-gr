@@ -214,3 +214,74 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
         with pytest.raises(RuntimeError, match="Ascend QKV fusion requires Triton-Ascend"):
             fusion(matched.graph)
         assert fusion.matched_count == 1
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_unfused_mrope_specialization() -> None:
+    import torch_npu  # noqa: F401 - register the native op schema
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_gr.platforms.npu.qkv_fusion import _lower_unfused_rope, _trace_qkv_pattern
+
+    def emitted(pos, q, k, cache, *, mode="half"):
+        return torch.ops.npu.npu_mrope.default(
+            pos, q, k, cache, 128, mrope_section=[0, 0, 0], rotary_mode=mode
+        )
+
+    with FakeTensorMode():
+        for dtype, width, mode, match in (
+            (torch.bfloat16, 4096, "half", True),
+            (torch.float16, 4096, "half", False),
+            (torch.bfloat16, 4096, "interleaved", False),
+            (torch.bfloat16, 2048, "half", False),
+        ):
+            inputs = [
+                torch.empty(5, dtype=torch.int64),
+                torch.empty(5, width, dtype=dtype),
+                torch.empty(5, 512, dtype=dtype),
+                torch.empty(1024, 128, dtype=dtype),
+            ]
+            gm = _trace_qkv_pattern(lambda *args, mode=mode: emitted(*args, mode=mode), inputs)
+            _lower_unfused_rope(gm.graph)
+            gm.graph.lint()
+            gm.recompile()
+            targets = [node.target for node in gm.graph.nodes]
+            assert targets.count(torch.ops.vllm.gr_ascend_neox_rope.default) == int(match)
+            assert targets.count(torch.ops.npu.npu_mrope.default) == int(not match)
+            q_out, k_out = gm(*inputs)
+            assert q_out.shape == inputs[1].shape and k_out.shape == inputs[2].shape
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_long_neox_prefill_matches_mrope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the short path and both sides of the long-prompt threshold."""
+    import torch_npu
+
+    import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - register the op
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+    if not torch.npu.is_available() or torch.npu.get_soc_version() != ASCEND_950_SOC:
+        pytest.skip("Ascend 950 is required")
+    device = torch.device("npu:0")
+    generator = torch.Generator().manual_seed(713)
+    cache = torch.randn(8192, 128, generator=generator).to(device, torch.bfloat16)
+    rotary = torch_npu.npu_rotary_mul
+    calls = []
+
+    def record(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        calls.append(tuple(x.shape))
+        return rotary(x, cos, sin)
+
+    monkeypatch.setattr(torch_npu, "npu_rotary_mul", record)
+    for rows in (256, 4095, 4096, 4097, 10240):
+        positions = torch.randint(0, 8192, (rows,), generator=generator).to(device)
+        q = torch.randn(rows, 4096, generator=generator).to(device, torch.bfloat16)
+        k = torch.randn(rows, 512, generator=generator).to(device, torch.bfloat16)
+        expected = torch_npu.npu_mrope(positions, q, k, cache, 128, mrope_section=[0, 0, 0])
+        calls.clear()
+        actual = torch.ops.vllm.gr_ascend_neox_rope(positions, q, k, cache)
+        assert calls == ([(1, rows, 32, 128), (1, rows, 4, 128)] if rows >= 4096 else [])
+        for value, ref in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, ref, rtol=0, atol=0)

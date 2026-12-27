@@ -255,6 +255,19 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                 result, _ = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
                 output.copy_(result)
             else:
+                if (
+                    entry.capturing
+                    and entry.final_attention is not None
+                    and layer is entry.final_attention
+                    and entry.layout == "TND"
+                    and self.num_heads == 32
+                    and self.num_kv_heads == 4
+                    and query.shape[-1] == 128
+                ):
+                    # Replay may narrow the last FIA output to a suffix. Zero
+                    # the other rows before the projection reads its input.
+                    graph_output.zero_()
+                    entry.final_task = len(entry.tasks)
                 entry.fia(kwargs, graph_output)
             return output
 

@@ -62,6 +62,9 @@ def parse_bsnd_specs(raw, buckets):
     return tuple(sorted(specs))
 
 
+_FINAL_QUERY_TILES = {4096: 512, 8192: 128, 10240: 192}
+
+
 @dataclass
 class PrefillGraph:
     layout: str
@@ -83,6 +86,9 @@ class PrefillGraph:
     shared_workspaces: list[torch.Tensor] | None = None
     final_experts: object | None = field(default=None, repr=False)
     final_row: torch.Tensor | None = None
+    final_attention: object | None = field(default=None, repr=False)
+    final_task: int | None = None
+    final_query_tile: int = 0
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -155,7 +161,16 @@ class PrefillGraph:
         import torch_npu
 
         serving = torch.npu.current_stream()
-        signature = (serving, tuple(q_ends), tuple(kv_lens), graph_tensor_binding(block_table))
+        # An exact prompt and a padded prompt can have the very same FIA
+        # lengths. The binding must still change if their output rows differ.
+        tile = self.final_query_tile
+        signature = (
+            serving,
+            tuple(q_ends),
+            tuple(kv_lens),
+            graph_tensor_binding(block_table),
+            tile,
+        )
         # Replay copies live page IDs into the same bound table before this call.
         if signature == self._last_update_signature:
             return
@@ -163,13 +178,20 @@ class PrefillGraph:
         self._last_update_signature = None
         with torch.npu.stream(stream):
             stream.wait_stream(serving)
-            for handle, args in self.tasks:
+            for index, (handle, args) in enumerate(self.tasks):
                 runtime = dict(
                     args,
                     actual_seq_qlen=q_ends,
                     actual_seq_kvlen=kv_lens,
                     block_table=block_table,
                 )
+                if tile and index == self.final_task:
+                    # Right-aligned causal masking keeps the last query at
+                    # the original position. Every layer writes all KV rows.
+                    runtime["actual_seq_qlen"] = [tile]
+                    runtime["query"] = args["query"][-tile:]
+                    output, lse = args["out"]
+                    runtime["out"] = [output[-tile:], lse]
                 torch.npu.graph_task_update_begin(stream, handle)
                 with _cleanup_on_graph_error(torch.npu.graph_task_update_end, stream):
                     torch_npu.npu_fused_infer_attention_score_v2.out(**runtime)
@@ -600,6 +622,8 @@ class AscendGraphManager:
                 entry.final_experts = getattr(experts, "routed_experts", None)
                 if entry.final_experts is not None:
                     entry.final_row = entry.ids.new_full((1,), total - 1)
+                    if total in _FINAL_QUERY_TILES:
+                        entry.final_attention = model.model.layers[-1].self_attn.attn
         starts = [0]
         for length in lengths:
             starts.append(starts[-1] + length)
@@ -745,6 +769,12 @@ class AscendGraphManager:
                 if batch != 1 or logits_indices != (total - 1,):
                     continue
                 entry.final_row.fill_(total - 1)
+                # A one-row FIA selects a different reduction kernel. Limit
+                # this optimization to validated 950 BF16 query/KV tiles and
+                # only when the last valid row is the end of the bucket.
+                entry.final_query_tile = 0
+                if entry.final_task is not None and total == bucket == metadata.seq_lens[0]:
+                    entry.final_query_tile = _FINAL_QUERY_TILES.get(total, 0)
             cache = self.runner.kv_cache
             block_size = cache.block_size
             if total < bucket:

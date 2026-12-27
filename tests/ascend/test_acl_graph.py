@@ -224,6 +224,64 @@ def test_prefix_hit_uses_tnd_and_updates_real_kv_lengths(
     update.assert_called_once()
 
 
+def test_last_fia_slices_only_full_prompts(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npu = Mock()
+    npu.stream.side_effect = lambda stream: nullcontext()
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    vendor = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", vendor)
+    m = graph_module
+    manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
+    manager.buckets = (10240,)
+    manager.bsnd_specs = ()
+    manager.replays = {"TND": 0}
+    manager.misses = 0
+    manager.max_batch = 1
+    manager.max_kvlen = 10368
+    manager.cols = 81
+    manager.update_stream = Mock()
+    manager.device = torch.device("cpu")
+    manager.runner = SimpleNamespace(kv_cache=SimpleNamespace(num_blocks=96, block_size=128))
+    entry = _prefill_entry(m, "TND", 10240)
+    entry.block_table = torch.zeros((1, 81), dtype=torch.int32)
+    entry.final_row = torch.tensor([10239])
+    entry.final_task = 1
+    q = torch.arange(10240)
+    out, lse = torch.zeros_like(q), torch.empty(1)
+    full = dict(query=q, out=[out, lse])
+    entry.tasks = [(object(), full), (object(), full)]
+    manager.prefill = {("TND", 10240, 0): entry}
+    op = vendor.npu_fused_infer_attention_score_v2.out
+    for total, prefix, expected in [
+        (10240, 0, 192),
+        (10239, 0, 10240),
+        (10240, 128, 10240),
+        (10240, 0, 192),
+    ]:
+        pages = (total + prefix + 127) // 128
+        metadata = m.AscendAttentionMetadata(
+            (0, total),
+            (total + prefix,),
+            torch.arange(pages, dtype=torch.int32).view(1, -1),
+            torch.arange(prefix, prefix + total, dtype=torch.int32),
+        )
+        op.reset_mock()
+        result = manager._replay_prefill(
+            q[:total], q[:total] + prefix, metadata, logits_indices=(total - 1,)
+        )
+        assert result is not None and op.call_count == 2
+        first, last = (c.kwargs for c in op.call_args_list)
+        assert first["query"] is q and first["actual_seq_qlen"] == [10240]
+        assert last["query"].data_ptr() == q[-expected:].data_ptr()
+        assert last["out"][0].data_ptr() == out[-expected:].data_ptr()
+        assert last["out"][1] is lse
+        assert last["actual_seq_qlen"] == [expected]
+        assert last["actual_seq_kvlen"] == [10240 + prefix]
+        assert full["query"] is q and full["out"][0] is out
+
+
 def test_tnd_update_reuses_only_the_last_successful_binding(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

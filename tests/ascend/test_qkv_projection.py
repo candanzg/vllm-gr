@@ -5,9 +5,11 @@ import pytest
 import torch
 
 
-@pytest.mark.l1
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("reason", ["valid", "fanout", "epsilon", "stride", "geometry", "dtype"])
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "reason", ["valid", "fanout", "epsilon", "stride", "geometry", "dtype"]
+)
 def test_match_only_supported_projection(reason: str) -> None:
     from vllm_gr.platforms.npu import qkv_fusion  # noqa: F401
     from vllm_gr.platforms.npu.ops.qkv_projection import fuse_projection
@@ -37,8 +39,8 @@ def test_match_only_supported_projection(reason: str) -> None:
         assert node.target == op and node.args[0] == mm
 
 
-@pytest.mark.l1
-@pytest.mark.cpu_test
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
 def test_projection_fake_shapes() -> None:
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -55,10 +57,10 @@ def test_projection_fake_shapes() -> None:
         assert all(t.dtype == x.dtype and t.device == x.device for t in out)
 
 
-@pytest.mark.l2
-@pytest.mark.npu_test
-@pytest.mark.parametrize("rows", [128, 4096, 8192, 10240])
-@torch.inference_mode()
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("rows", [128, 4096, 8192, 10240])  # type: ignore[misc]
+@torch.inference_mode()  # type: ignore[misc]
 def test_projection_matches_graph_replay(rows: int) -> None:
     from vllm_gr.platforms.npu.ops.qkv_kernel import fused_qkv_rmsnorm_rope
     from vllm_gr.platforms.npu.ops.qkv_projection import _matches, projection_key

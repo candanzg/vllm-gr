@@ -100,6 +100,7 @@ include = ["vllm_gr*"]
 "vllm_gr.config" = ["default_config.yaml"]
 "vllm_gr.entrypoints.grpc" = ["proto/*.proto"]
 "vllm_gr.entrypoints.grpc.generated" = ["README.md"]
+"vllm_gr.platforms.npu.ops" = ["qkv_projection_950.asc"]
 
 [tool.setuptools_scm]
 # setup.py owns version selection and device suffixes.

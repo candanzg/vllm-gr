@@ -235,7 +235,13 @@ def test_qwen3_moe_explicit_heads_fuse_and_preserve_results() -> None:
     device = torch.device("npu:0")
     dtype = torch.bfloat16
 
-    def emitted(qkv, qw, kw, cache, positions):
+    def emitted(
+        qkv: torch.Tensor,
+        qw: torch.Tensor,
+        kw: torch.Tensor,
+        cache: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = qkv.shape[0]
         q, k, v = qkv.split([4096, 512, 512], dim=-1)
         q = torch.ops.npu.npu_rms_norm.default(q.view(rows, 32, 128), qw.detach())[0]
@@ -293,10 +299,18 @@ def test_unfused_mrope_specialization() -> None:
 
     from vllm_gr.platforms.npu.qkv_fusion import _lower_unfused_rope, _trace_qkv_pattern
 
-    def emitted(pos, q, k, cache, *, mode="half"):
-        return torch.ops.npu.npu_mrope.default(
+    def emitted(
+        pos: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cache: torch.Tensor,
+        *,
+        mode: str = "half",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q_out, k_out = torch.ops.npu.npu_mrope.default(
             pos, q, k, cache, 128, mrope_section=[0, 0, 0], rotary_mode=mode
         )
+        return q_out, k_out
 
     with FakeTensorMode():
         for dtype, width, mode, match in (

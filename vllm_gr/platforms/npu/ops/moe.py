@@ -24,7 +24,9 @@ def _final_row(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
     if not isinstance(metadata, dict) or not metadata:
         return None
     entry = getattr(next(iter(metadata.values())), "graph_prefill", None)
-    if getattr(entry, "final_experts", None) is not layer or entry.capacity != x.shape[0]:
+    if entry is None or getattr(entry, "final_experts", None) is not layer:
+        return None
+    if entry.capacity != x.shape[0]:
         return None
     return entry.final_row
 

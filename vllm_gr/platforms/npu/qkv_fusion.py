@@ -15,6 +15,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_gr.models import model_features
+from vllm_gr.platforms.npu.ops.qkv_projection import fuse_projection, projection_key
 from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
 
 
@@ -261,6 +262,7 @@ class QkNormRopeFusionPass(VllmInductorPass):
     """Fuse the supported Qwen3 full-head NeoX attention input preparation."""
 
     use_neox_rope = False
+    projection_hash = ""
 
     @enable_fake_mode
     def __init__(self, config):
@@ -290,6 +292,12 @@ class QkNormRopeFusionPass(VllmInductorPass):
             and (4096, 512) in self.geometries
             and torch.npu.get_soc_version() == ASCEND_950_SOC
         )
+        if (
+            self.use_neox_rope
+            and model.hf_text_config.model_type == "qwen3_moe"
+            and self.eps == 1e-6
+        ):
+            self.projection_hash = projection_key()
         for q_size, kv_size in self.geometries:
             register_qkv_pattern(
                 self.patterns, q_size, kv_size, self.eps, dtype, config.device_config.device
@@ -307,6 +315,8 @@ class QkNormRopeFusionPass(VllmInductorPass):
 
     def __call__(self, graph):
         self.matched_count = apply_qkv_patterns(self.patterns, graph)
+        if self.matched_count and self.projection_hash:
+            logger.info("Fused %d Ascend 950DT QKV projections", fuse_projection(graph))
         if self.use_neox_rope:
             _lower_unfused_rope(graph)
         if self.matched_count:
@@ -335,6 +345,7 @@ class QkNormRopeFusionPass(VllmInductorPass):
             _neox_rope,
             _neox_rope_fake,
             repr(self.use_neox_rope),
+            repr(self.projection_hash),
             repr(self.geometries),
             repr(self.eps),
             kernel_sha,

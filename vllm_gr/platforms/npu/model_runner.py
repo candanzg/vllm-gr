@@ -575,6 +575,7 @@ class AscendModelRunner:
                     metadata,
                     user_kv_prefill_tokens=user_kv_prefill_tokens,
                     require_full_decode=require_full_decode,
+                    logits_indices=logits_indices,
                 )
             if hidden is None:
                 if user_kv_prefill_tokens is not None:

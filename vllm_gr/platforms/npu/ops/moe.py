@@ -12,6 +12,23 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 
 
+def _final_row(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    """Select only the requested row in the last MoE of a single-sequence TND graph."""
+    if x.shape[0] < 4096 or x.device.type != "npu" or x.dtype != torch.bfloat16:
+        return None
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    if not is_forward_context_available():
+        return None
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict) or not metadata:
+        return None
+    entry = getattr(next(iter(metadata.values())), "graph_prefill", None)
+    if getattr(entry, "final_experts", None) is not layer or entry.capacity != x.shape[0]:
+        return None
+    return entry.final_row
+
+
 @UnquantizedFusedMoEMethod.register_oot
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """Keep the native expert weights and use the Ascend local expert ABI."""
@@ -51,6 +68,10 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
         hidden = x.reshape(-1, x.shape[-1])
         logits = router_logits.reshape(-1, router_logits.shape[-1])
+        row = _final_row(layer, hidden)
+        if row is not None:
+            hidden = hidden.index_select(0, row)
+            logits = logits.index_select(0, row)
         scores = logits.float().softmax(dim=-1)
         topk_weights, topk_ids = scores.topk(layer.top_k, dim=-1)
         if layer.renormalize:
@@ -96,4 +117,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             sorted_indices=expanded_row_idx.abs(),
             probs=topk_weights.to(down.dtype),
         )
+        if row is not None:
+            # The native decoder adds a full-size residual. Non-logit rows are
+            # unobserved after this point, but the graph still needs its shape.
+            output = x.new_zeros((x.numel() // x.shape[-1], x.shape[-1]))
+            return output.index_copy_(0, row, combined).reshape(x.shape)
         return combined.reshape(x.shape)

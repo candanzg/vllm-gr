@@ -81,6 +81,8 @@ class PrefillGraph:
     workspaces: dict = field(default_factory=dict)
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
+    final_experts: object | None = field(default=None, repr=False)
+    final_row: torch.Tensor | None = None
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -578,6 +580,26 @@ class AscendGraphManager:
             shared_workspaces=shared_workspaces,
         )
         lengths = [total // batch + (i < total % batch) for i in range(batch)]
+        if layout == "TND" and self.max_batch == 1 and total >= 4096 and self.device.type == "npu":
+            from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
+
+            from .soc import ASCEND_950_SOC
+
+            model = self.runner.get_model()
+            if (
+                type(model) is Qwen3MoeForCausalLM
+                and self.runner.model_config.dtype == torch.bfloat16
+                and model.config.num_experts == 128
+                and model.config.num_experts_per_tok == 8
+                and torch.npu.get_soc_version() == ASCEND_950_SOC
+            ):
+                # Only the final, token-local FFN can discard rows. Every attention
+                # layer still populates the full prefix cache for future requests.
+                mlp = model.model.layers[-1].mlp
+                experts = getattr(mlp, "experts", None)
+                entry.final_experts = getattr(experts, "routed_experts", None)
+                if entry.final_experts is not None:
+                    entry.final_row = entry.ids.new_full((1,), total - 1)
         starts = [0]
         for length in lengths:
             starts.append(starts[-1] + length)
@@ -608,7 +630,14 @@ class AscendGraphManager:
 
     @torch.inference_mode()
     def replay(
-        self, ids, positions, metadata, *, user_kv_prefill_tokens=None, require_full_decode=False
+        self,
+        ids,
+        positions,
+        metadata,
+        *,
+        user_kv_prefill_tokens=None,
+        require_full_decode=False,
+        logits_indices=None,
     ):
         if self._task_update_error is not None:
             raise RuntimeError(
@@ -633,7 +662,11 @@ class AscendGraphManager:
                 self.decode_fallbacks += 1
             return hidden
         return self._replay_prefill(
-            ids, positions, metadata, user_kv_prefill_tokens=user_kv_prefill_tokens
+            ids,
+            positions,
+            metadata,
+            user_kv_prefill_tokens=user_kv_prefill_tokens,
+            logits_indices=logits_indices,
         )
 
     def decode_bank(self, batch, width, steps):
@@ -668,7 +701,9 @@ class AscendGraphManager:
         self.replays["decode"] += 1
         return entry.output
 
-    def _replay_prefill(self, ids, positions, metadata, *, user_kv_prefill_tokens=None):
+    def _replay_prefill(
+        self, ids, positions, metadata, *, user_kv_prefill_tokens=None, logits_indices=None
+    ):
         if metadata.block_table is None or metadata.slot_mapping is None:
             return None
         starts = metadata.query_start_loc
@@ -704,6 +739,12 @@ class AscendGraphManager:
             q_ends, kv_lens = padded_tnd_lengths(starts, metadata.seq_lens, bucket)
             if max(kv_lens) > self.max_kvlen or metadata.block_table.shape[1] > self.cols:
                 continue
+            if entry.final_row is not None:
+                # An unselected hidden-state consumer requires every output row.
+                # Use the real prompt end, never the padded bucket boundary.
+                if batch != 1 or logits_indices != (total - 1,):
+                    continue
+                entry.final_row.fill_(total - 1)
             cache = self.runner.kv_cache
             block_size = cache.block_size
             if total < bucket:

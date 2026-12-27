@@ -116,6 +116,38 @@ def _prefill_entry(m: Any, layout: str, capacity: int = 8) -> Any:
     return entry
 
 
+def test_final_expert_row_tracks_logit_position_in_padded_bucket(graph_module: Any) -> None:
+    m = graph_module
+    manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
+    manager.buckets = (8,)
+    manager.bsnd_specs = ()
+    manager.replays = {"TND": 0}
+    manager.misses = 0
+    manager.max_batch = 1
+    manager.max_kvlen = 512
+    manager.cols = 4
+    manager.update_stream = Mock()
+    manager.device = torch.device("cpu")
+    manager.runner = SimpleNamespace(kv_cache=SimpleNamespace(num_blocks=10, block_size=128))
+    entry = _prefill_entry(m, "TND")
+    entry.final_row = torch.tensor([7])
+    entry.update = Mock()
+    manager.prefill = {("TND", 8, 0): entry}
+    for total, prefix in ((5, 128), (8, 0), (1, 256)):
+        metadata = m.AscendAttentionMetadata(
+            (0, total),
+            (prefix + total,),
+            torch.tensor([[1, 2, 3]], dtype=torch.int32),
+            torch.arange(total, dtype=torch.int32) + 128,
+        )
+        ids = torch.arange(total)
+        assert manager._replay_prefill(ids, ids, metadata) is None
+        assert manager._replay_prefill(ids, ids, metadata, logits_indices=(0, 1)) is None
+        result = manager._replay_prefill(ids, ids, metadata, logits_indices=(total - 1,))
+        assert result is not None and entry.final_row.item() == total - 1
+    assert manager.replays["TND"] == 3
+
+
 def test_fixed_regions_bsnd_without_prefix(graph_module: Any) -> None:
     m = graph_module
     manager = m.AscendGraphManager.__new__(m.AscendGraphManager)

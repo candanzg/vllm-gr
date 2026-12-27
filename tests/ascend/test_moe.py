@@ -198,6 +198,41 @@ class _CPUVendor:
         return (rows.view(*probs.shape, -1) * probs.unsqueeze(-1)).sum(dim=1)
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_selected_last_expert_preserves_requested_rows(
+    moe_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vllm.forward_context as context
+
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or torch.npu.get_soc_version() != ASCEND_950_SOC:
+        pytest.skip("requires an Ascend 950 NPU")
+    x, w13, w2, logits = _cpu_inputs(4096, torch.bfloat16)
+    layer = _layer(moe_module, w13.npu(), w2.npu(), True, 1.25)
+    x, logits = x.npu(), logits.npu()
+    method = _method(moe_module)
+    row = torch.tensor([0], device=x.device)
+    entry = SimpleNamespace(final_experts=layer, capacity=x.shape[0], final_row=row)
+    metadata = SimpleNamespace(graph_prefill=entry)
+    forward = SimpleNamespace(attn_metadata={"attention": metadata})
+    monkeypatch.setattr(context, "get_forward_context", lambda: forward)
+    monkeypatch.setattr(context, "is_forward_context_available", lambda: True)
+    with torch.inference_mode():
+        assert moe_module._final_row(object(), x) is None
+        assert moe_module._final_row(layer, x[:4095]) is None
+        metadata.graph_prefill = None
+        expected = method.apply_monolithic(layer, x, logits)
+        metadata.graph_prefill = entry
+        for end in (4095, 2046, 0):
+            row.fill_(end)
+            actual = method.apply_monolithic(layer, x, logits)
+            assert torch.equal(actual[end], expected[end])
+            assert torch.count_nonzero(actual) == torch.count_nonzero(expected[end])
+
+
 def _assert_expert_accuracy(actual: torch.Tensor, expected: torch.Tensor) -> None:
     # FP32 reference versus the FP16/BF16 grouped GEMM and fused expert path.
     # BF16 needs a larger rounding budget than FP16.

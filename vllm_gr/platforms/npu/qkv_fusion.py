@@ -119,7 +119,12 @@ def _trace_qkv_pattern(*args, **kwargs):
     return gm
 
 
-def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device):
+def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device, *, explicit_heads=False):
+    # Qwen3 MoE can emit the head counts as constants even with symbolic
+    # token counts. Match that graph without changing the original -1 form.
+    q_heads = q_size // 128 if explicit_heads else -1
+    k_heads = kv_size // 128 if explicit_heads else -1
+
     def pattern(qkv, q_weight, k_weight, cos_sin_cache, positions):
         try:
             q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -134,10 +139,8 @@ def register_qkv_pattern(patterns, q_size, kv_size, eps, dtype, device):
                 return torch.ops.npu.npu_rms_norm.default(x, weight)[0]
             return torch.ops.npu.npu_rms_norm.default(x, weight, eps)[0]
 
-        # Match Qwen3's view before RMSNorm. Tracing reshape here resolves -1
-        # to a concrete head count, unlike the inferred dimension in the FX graph.
-        q_norm = norm(q.view(tokens, -1, 128), q_weight).reshape(tokens, q_size)
-        k_norm = norm(k.view(tokens, -1, 128), k_weight).reshape(tokens, kv_size)
+        q_norm = norm(q.view(tokens, q_heads, 128), q_weight).reshape(tokens, q_size)
+        k_norm = norm(k.view(tokens, k_heads, 128), k_weight).reshape(tokens, kv_size)
         q_rot, k_rot = torch.ops.npu.npu_mrope.default(
             positions,
             q_norm.reshape(tokens, -1),
@@ -291,6 +294,16 @@ class QkNormRopeFusionPass(VllmInductorPass):
             register_qkv_pattern(
                 self.patterns, q_size, kv_size, self.eps, dtype, config.device_config.device
             )
+            if self.use_neox_rope and (q_size, kv_size) == (4096, 512):
+                register_qkv_pattern(
+                    self.patterns,
+                    q_size,
+                    kv_size,
+                    self.eps,
+                    dtype,
+                    config.device_config.device,
+                    explicit_heads=True,
+                )
 
     def __call__(self, graph):
         self.matched_count = apply_qkv_patterns(self.patterns, graph)

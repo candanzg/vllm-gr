@@ -216,6 +216,75 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
         assert fusion.matched_count == 1
 
 
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_qwen3_moe_explicit_heads_fuse_and_preserve_results() -> None:
+    pytest.importorskip("torch_npu")
+    from torch._inductor.pattern_matcher import PatternMatcherPass
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_gr.platforms.npu.qkv_fusion import (
+        _trace_qkv_pattern,
+        apply_qkv_patterns,
+        register_qkv_pattern,
+    )
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
+
+    if not torch.npu.is_available() or torch.npu.get_soc_version() != ASCEND_950_SOC:
+        pytest.skip("requires an Ascend 950 NPU")
+    device = torch.device("npu:0")
+    dtype = torch.bfloat16
+
+    def emitted(qkv, qw, kw, cache, positions):
+        rows = qkv.shape[0]
+        q, k, v = qkv.split([4096, 512, 512], dim=-1)
+        q = torch.ops.npu.npu_rms_norm.default(q.view(rows, 32, 128), qw.detach())[0]
+        k = torch.ops.npu.npu_rms_norm.default(k.view(rows, 4, 128), kw.detach())[0]
+        q, k = torch.ops.npu.npu_mrope.default(
+            positions,
+            q.reshape(rows, 4096).reshape(rows, -1),
+            k.reshape(rows, 512).reshape(rows, -1),
+            cache,
+            128,
+            mrope_section=[0, 0, 0],
+        )
+        return q, k, v
+
+    with FakeTensorMode():
+        patterns = PatternMatcherPass(pass_name="test_moe_qkv")
+        for fixed in (False, True):
+            register_qkv_pattern(patterns, 4096, 512, 1e-6, dtype, device, explicit_heads=fixed)
+        gm = _trace_qkv_pattern(
+            emitted,
+            [
+                torch.empty(7, 5120, device=device, dtype=dtype),
+                torch.empty(128, device=device, dtype=dtype),
+                torch.empty(128, device=device, dtype=dtype),
+                torch.empty(8192, 128, device=device, dtype=dtype),
+                torch.empty(7, device=device, dtype=torch.int64),
+            ],
+        )
+        assert apply_qkv_patterns(patterns, gm.graph) == 1
+        gm.graph.lint()
+        assert any(
+            n.target == torch.ops.vllm.gr_ascend_qkv_rmsnorm_rope.default for n in gm.graph.nodes
+        )
+
+    torch.manual_seed(725)
+    qw, kw = torch.randn(2, 128, dtype=dtype, device=device).unbind(0)
+    phase = torch.randn(8192, 64, device=device)
+    cache = torch.cat((phase.cos(), phase.sin()), dim=-1).to(dtype)
+    for rows in (128, 256, 10240):
+        qkv = torch.randn(rows, 5120, device=device, dtype=dtype)
+        positions = torch.randint(0, 8192, (rows,), device=device)
+        expected = emitted(qkv, qw, kw, cache, positions)
+        outputs = torch.ops.vllm.gr_ascend_qkv_rmsnorm_rope(
+            qkv, qw, kw, cache, positions, 4096, 512, 1e-6
+        )
+        for actual, ref in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+
+
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_unfused_mrope_specialization() -> None:

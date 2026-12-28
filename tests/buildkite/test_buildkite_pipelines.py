@@ -17,6 +17,92 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "platform,image,hardware,other_image",
+    [("gpu", "cuda", "l4_1", "npu")],
+)
+def test_weekly_full_recall(platform: str, image: str, hardware: str, other_image: str) -> None:
+    root = REPO_ROOT / ".buildkite"
+    flag = f"WEEKLY_{platform.upper()}_RECALL"
+    schedule = json.loads((root / f"schedules/weekly-{platform}-recall.json").read_text())
+    assert schedule["cronline"] == "30 23 * * 6 Asia/Shanghai"
+    assert schedule["branch"] == "main" and schedule["env"] == {flag: "1"}
+    steps = yaml.safe_load((root / "ci-steps.yml").read_text())["steps"]
+    jobs = {step["key"]: step for step in steps if "key" in step}
+    upload = jobs[f"upload-{image}-weekly-pipeline"]
+    assert f'build.env("{flag}") == "1"' in upload["if"]
+    assert (
+        'build.branch == "main"' in upload["if"] and "build.pull_request.id == null" in upload["if"]
+    )
+    assert upload["depends_on"] == f"{image}-image-build"
+    for key in (
+        f"{other_image}-image-build",
+        "upload-merge-pipeline",
+        "upload-npu-merge-pipeline",
+        "upload-cuda-nightly-pipeline",
+        "upload-npu-nightly-pipeline",
+    ):
+        assert f'build.env("{flag}") != "1"' in jobs[key]["if"]
+    pipeline = REPO_ROOT / shlex.split(upload["command"])[-1]
+    (job,) = yaml.safe_load(pipeline.read_text())["steps"]
+    assert job["depends_on"] == upload["key"]
+    assert job["mirror_hardwares"] == hardware
+    args = shlex.split(job["command"])
+    assert (
+        f"l5 and {platform}_test" in args
+        and "--run-slow" in args
+        and "--strict-test-levels" in args
+    )
+    assert args[-1] == f"tests/e2e/test_beam_search_recall_full_{platform}.py"
+    assert (REPO_ROOT / args[-1]).is_file()
+    assert job["env"]["V1_RECALL_GPU_MEMORY_UTILIZATION"] == "0.7"
+    output = job["env"]["V1_FULL_RECALL_OUTPUT_DIR"]
+    assert f"{output}/*.json" in job["artifact_paths"]
+    assert f"{output}/*.log" in job["artifact_paths"]
+
+
+def test_weekly_flags_do_not_suppress_pr_jobs() -> None:
+    steps = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())["steps"]
+    conditions = {s["key"]: " ".join(s["if"].split()) for s in steps if "if" in s}
+    for key in ("upload-merge-pipeline", "upload-npu-merge-pipeline"):
+        assert conditions[key] == (
+            'build.env("NIGHTLY") != "1" && '
+            '((build.branch == "main" && build.pull_request.id == null && '
+            'build.env("WEEKLY_GPU_RECALL") != "1") || '
+            '(build.pull_request.id != null && build.pull_request.base_branch == "main" && '
+            'build.pull_request.draft == false && build.pull_request.labels includes "merge-test"))'
+        )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "base,draft,labels,weekly",
+    [
+        ("main", False, {"weekly-test"}, True),
+        ("main", True, {"weekly-test"}, False),
+        ("release", False, {"weekly-test"}, False),
+        ("main", False, {"nightly-test"}, False),
+        ("main", False, set(), False),
+    ],
+)
+def test_weekly_pr_selection(base: str, draft: bool, labels: set[str], weekly: bool) -> None:
+    steps = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())["steps"]
+    conditions = {s["key"]: " ".join(s["if"].split()) for s in steps if "if" in s}
+    # The first branch is schedule-only. Check the pull request guards separately.
+    guards = {
+        "build.pull_request.id != null": True,
+        'build.pull_request.base_branch == "main"': base == "main",
+        "build.pull_request.draft == false": not draft,
+    }
+    scheduled, pr = conditions["upload-cuda-weekly-pipeline"].split(") || (")
+    assert scheduled.startswith('(build.branch == "main" && build.pull_request.id == null && ')
+    *terms, label_check = pr.removesuffix(")").split(" && ")
+    assert set(terms) == set(guards)
+    selected = all(guards[t] for t in terms) and any(
+        label_check == f'build.pull_request.labels includes "{label}"' for label in labels
+    )
+    assert selected == weekly
+
+
 def test_h100_calibration_is_opt_in_and_non_blocking() -> None:
     pipeline = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())
     (job,) = [s for s in pipeline["steps"] if s.get("key") == "beam-h100-calibration"]

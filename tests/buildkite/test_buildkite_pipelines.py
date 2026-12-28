@@ -4,9 +4,11 @@
 
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     "platform,image,hardware,other_image",
-    [("gpu", "cuda", "l4_1", "npu")],
+    [("gpu", "cuda", "l4_1", "npu"), ("npu", "npu", "a2b3_npu_1", "cuda")],
 )
 def test_weekly_full_recall(platform: str, image: str, hardware: str, other_image: str) -> None:
     root = REPO_ROOT / ".buildkite"
@@ -55,20 +57,77 @@ def test_weekly_full_recall(platform: str, image: str, hardware: str, other_imag
     )
     assert args[-1] == f"tests/e2e/test_beam_search_recall_full_{platform}.py"
     assert (REPO_ROOT / args[-1]).is_file()
-    assert job["env"]["V1_RECALL_GPU_MEMORY_UTILIZATION"] == "0.7"
+    if platform == "gpu":
+        assert job["env"]["V1_RECALL_GPU_MEMORY_UTILIZATION"] == "0.7"
+    else:
+        assert job["env"]["VLLM_GR_TARGET_DEVICE"] == "npu"
+        assert job["env"]["VLLM_PLUGINS"] == "vllm_gr,vllm_gr_ascend"
+    assert job["parallelism"] == 3
+    assert "%n/%t" in job["label"]
+    assert job["env"]["V1_FULL_RECALL_SHARDED"] == "1"
     output = job["env"]["V1_FULL_RECALL_OUTPUT_DIR"]
-    assert f"{output}/*.json" in job["artifact_paths"]
-    assert f"{output}/*.log" in job["artifact_paths"]
+    assert f"{output}/shard-*/*.json" in job["artifact_paths"]
+    assert f"{output}/shard-*/*.log" in job["artifact_paths"]
+
+    uploader = runpy.run_path(str(root / "common/scripts/upload_pipeline.py"))
+    presets = yaml.safe_load(uploader["HARDWARE_PATH"].read_text())["mirror_hardwares"]
+    original = deepcopy(presets[hardware])
+    uploader["expand_steps"]([job], presets)
+    assert presets[hardware] == original
+    assert "kubernetes_distinct_hosts" not in job
+    assert job["timeout_in_minutes"] == 24 * 60
+    kubernetes = job["plugins"][0]["kubernetes"]
+    assert kubernetes["jobActiveDeadlineSeconds"] == 25 * 3600
+    metadata = kubernetes["metadata"]
+    if platform == "gpu":
+        assert metadata["annotations"]["karpenter.sh/do-not-disrupt"] == "true"
+    anti = kubernetes["podSpec"]["affinity"]["podAntiAffinity"]
+    (rule,) = anti["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert rule["topologyKey"] == "kubernetes.io/hostname"
+    selector = rule["labelSelector"]["matchLabels"]
+    assert selector == {
+        "vllm.ai/parallel-build": "${BUILDKITE_BUILD_ID?}",
+        "vllm.ai/parallel-step": f"l5-{platform}-full-recall",
+    }
+    assert selector.items() <= metadata["labels"].items()
+
+
+def test_weekly_npu_recall_keeps_cuda_image_for_l1_parity() -> None:
+    steps = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())["steps"]
+    jobs = {step["key"]: step for step in steps if "key" in step}
+    conditions = {key: " ".join(job["if"].split()) for key, job in jobs.items() if "if" in job}
+    main = 'build.branch == "main" && build.pull_request.id == null'
+    parity = 'build.env("L1_PARITY") == "1"'
+    assert conditions["upload-l1-parity"] == f"{main} && {parity}"
+    assert jobs["upload-l1-parity"]["depends_on"] == "cuda-image-build"
+    assert conditions["npu-image-build"].startswith(
+        f'({main} && (build.env("WEEKLY_GPU_RECALL") != "1" || '
+        'build.env("WEEKLY_NPU_RECALL") == "1")) || '
+    )
+    # On a non-PR main build with only WEEKLY_NPU_RECALL set, all other
+    # alternatives are false. L1 parity must independently enable CUDA.
+    assert set(conditions["cuda-image-build"].split(" || ")) == {
+        'build.branch != "main"',
+        "build.pull_request.id != null",
+        'build.env("WEEKLY_NPU_RECALL") != "1"',
+        'build.env("WEEKLY_GPU_RECALL") == "1"',
+        parity,
+        'build.env("VLLM_GR_CALIBRATE_H100") == "1"',
+    }
 
 
 def test_weekly_flags_do_not_suppress_pr_jobs() -> None:
     steps = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())["steps"]
     conditions = {s["key"]: " ".join(s["if"].split()) for s in steps if "if" in s}
+    # A pull request always builds the CUDA image, even with an NPU-only flag.
+    assert conditions["cuda-image-build"].startswith(
+        'build.branch != "main" || build.pull_request.id != null || '
+    )
     for key in ("upload-merge-pipeline", "upload-npu-merge-pipeline"):
         assert conditions[key] == (
             'build.env("NIGHTLY") != "1" && '
             '((build.branch == "main" && build.pull_request.id == null && '
-            'build.env("WEEKLY_GPU_RECALL") != "1") || '
+            'build.env("WEEKLY_GPU_RECALL") != "1" && build.env("WEEKLY_NPU_RECALL") != "1") || '
             '(build.pull_request.id != null && build.pull_request.base_branch == "main" && '
             'build.pull_request.draft == false && build.pull_request.labels includes "merge-test"))'
         )
@@ -87,20 +146,30 @@ def test_weekly_flags_do_not_suppress_pr_jobs() -> None:
 def test_weekly_pr_selection(base: str, draft: bool, labels: set[str], weekly: bool) -> None:
     steps = yaml.safe_load((REPO_ROOT / ".buildkite/ci-steps.yml").read_text())["steps"]
     conditions = {s["key"]: " ".join(s["if"].split()) for s in steps if "if" in s}
-    # The first branch is schedule-only. Check the pull request guards separately.
+    assert "build.pull_request.id != null" in conditions["cuda-image-build"].split(" || ")
+    # The first branch is schedule-only. Evaluate the actual PR guards and
+    # label alternatives for each upload and its NPU image dependency.
     guards = {
         "build.pull_request.id != null": True,
         'build.pull_request.base_branch == "main"': base == "main",
         "build.pull_request.draft == false": not draft,
     }
-    scheduled, pr = conditions["upload-cuda-weekly-pipeline"].split(") || (")
-    assert scheduled.startswith('(build.branch == "main" && build.pull_request.id == null && ')
-    *terms, label_check = pr.removesuffix(")").split(" && ")
-    assert set(terms) == set(guards)
-    selected = all(guards[t] for t in terms) and any(
-        label_check == f'build.pull_request.labels includes "{label}"' for label in labels
-    )
-    assert selected == weekly
+    selected = {"cuda-image-build"}
+    for key in ("npu-image-build", "upload-cuda-weekly-pipeline", "upload-npu-weekly-pipeline"):
+        scheduled, pr = conditions[key].split(") || (")
+        assert scheduled.startswith('(build.branch == "main" && build.pull_request.id == null && ')
+        *terms, alternatives = pr.removesuffix(")").split(" && ")
+        assert set(terms) == set(guards)
+        checks = alternatives.removeprefix("(").removesuffix(")").split(" || ")
+        if all(guards[t] for t in terms) and any(
+            f'build.pull_request.labels includes "{label}"' in checks for label in labels
+        ):
+            selected.add(key)
+
+    uploads = {"upload-cuda-weekly-pipeline", "upload-npu-weekly-pipeline"}
+    assert selected & uploads == (uploads if weekly else set())
+    if weekly:
+        assert {"cuda-image-build", "npu-image-build"} <= selected
 
 
 def test_h100_calibration_is_opt_in_and_non_blocking() -> None:

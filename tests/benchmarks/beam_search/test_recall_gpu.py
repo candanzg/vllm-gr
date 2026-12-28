@@ -467,7 +467,9 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     assert len(list(output.glob("runs/run-*/groups/*/run.log"))) == repeats * 2
     assert len(list(output.glob("runs/run-*/groups/*/attention_diagnostics.json"))) == repeats * 2
     snapshot.assert_called_once_with(
-        repo_id="OpenOneRec/OneRec-1.7B", revision="cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
+        repo_id="OpenOneRec/OneRec-1.7B",
+        revision="cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+        ignore_patterns=[".gitattributes", "LICENSE", "README.md", "assets/*.png"],
     )
 
 

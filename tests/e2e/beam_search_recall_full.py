@@ -27,7 +27,15 @@ from benchmarks.open_one_rec.tasks.recommendation import utils as sid
 from benchmarks.open_one_rec.tasks.recommendation import utils_by_pid as item
 from tests.helpers.result import write_json
 
-GROUPS = {"PID": ("video", "ad", "label_cond", "interactive"), "IID": ("product",)}
+# Each parallel job owns complete tasks. Product uses a separate IID catalog.
+SHARDS: tuple[dict[str, tuple[str, ...]], ...] = (
+    {"PID": ("video",)},
+    {"PID": ("ad",), "IID": ("product",)},
+    {"PID": ("label_cond", "interactive")},
+)
+GROUPS = {
+    kind: tuple(task for shard in SHARDS for task in shard.get(kind, ())) for kind in ("PID", "IID")
+}
 MODES = ("constrained", "unconstrained")
 METRICS = ("sid_recall@32", "item_recall@32")
 ITEM_MAPPING = "Maximum count_after_downsample, then smallest numeric item ID on ties."
@@ -57,6 +65,14 @@ SETTINGS: dict[str, Any] = {
     "input_truncation": False,
     "sid_stage_vocab": False,
 }
+
+
+def groups_for_shard(shard: int | None) -> dict[str, tuple[str, ...]]:
+    if shard is None:
+        return GROUPS
+    if not 0 <= shard < len(SHARDS):
+        raise ValueError(f"Invalid full Recall shard: {shard}")
+    return SHARDS[shard]
 
 
 def _choose_item(entries: list[dict[str, int]]) -> int:
@@ -248,7 +264,7 @@ def _effective_settings(config: Any, gr: Any, params: Any) -> dict[str, Any]:
 
 
 def _gr_settings(
-    device: Literal["cuda"], table_path: Path, digests: dict[str, str] | None
+    device: Literal["cuda", "npu"], table_path: Path, digests: dict[str, str] | None
 ) -> dict[str, Any]:
     steps = SETTINGS["sid_steps"]
     gr: dict[str, Any] = {
@@ -265,7 +281,7 @@ def _gr_settings(
         gr["constraint_table"] = {
             "path": str(table_path),
             "format": "constraint_table_v1",
-            "backend": device,
+            "backend": "platform" if device == "npu" else "cuda",
             "max_top_k": WIDTH,
             "digests": {"artifact": digests["artifact"], "tokenizer": digests["tokenizer"]},
         }
@@ -279,7 +295,8 @@ def measure_group(
     mode: str,
     output: Path,
     *,
-    device: Literal["cuda"] = "cuda",
+    device: Literal["cuda", "npu"] = "cuda",
+    shard: int | None = None,
 ) -> None:
     import pyarrow.parquet as pq
     import torch
@@ -290,8 +307,17 @@ def measure_group(
     from vllm_gr.entrypoints.gr import GRLLM
     from vllm_gr.sampling_params import BeamSearchParams
 
+    if device == "npu":
+        import torch_npu
+
+        from benchmarks.beam_search.runtime_checks_npu import verify_npu_workers
+
+        if not torch_npu.npu.is_available():
+            raise RuntimeError("Ascend full Recall requires an available NPU")
+
+    tasks = groups_for_shard(shard)[kind]
     started = time.monotonic()
-    memory = _memory_utilization()
+    memory = 0.5 if device == "npu" else _memory_utilization()
     tokenizer = AutoTokenizer.from_pretrained(model)
     raw = item.load_pid_mapping(str(data / f"sid2{kind.lower()}.json"))
     mapping = {code: _choose_item(entries) for code, entries in raw.items()}
@@ -339,9 +365,18 @@ def measure_group(
         result["settings"] = _effective_settings(config, resolved, params)
         if result["settings"] != SETTINGS:
             raise ValueError(f"Unexpected effective Recall settings: {result['settings']}")
+        if device == "npu":
+            workers = verify_npu_workers(engine)
+            print(f"Verified Ascend V2 workers: {workers}", flush=True)
+            platform = {
+                "device": torch_npu.npu.get_device_name(0),
+                "torch_npu": str(torch_npu.__version__),
+                "worker_identities": workers,
+            }
+        else:
+            platform = {"device": torch.cuda.get_device_name(0), "cuda": torch.version.cuda}
         result["runtime"] = {
-            "device": torch.cuda.get_device_name(0),
-            "cuda": torch.version.cuda,
+            **platform,
             "torch": str(torch.__version__),
             "vllm": version("vllm"),
             "entrypoint": engine.beam_search.__qualname__,
@@ -354,7 +389,7 @@ def measure_group(
             flush=True,
         )
         loader = DataLoaderWrapper(tokenizer=tokenizer, data_dir=str(data))
-        for task in GROUPS[kind]:
+        for task in tasks:
             task_start = time.monotonic()
             count = pq.read_metadata(data / task / f"{task}_test.parquet").num_rows
             rows = loader.load_data(task, split="test", sample_ids=list(range(count)))
@@ -380,11 +415,20 @@ def measure_group(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cuda",), default="cuda")
+    parser.add_argument("--device", choices=("cuda", "npu"), default="cuda")
+    parser.add_argument("--shard", type=int, choices=range(len(SHARDS)))
     parser.add_argument("model", type=Path)
     parser.add_argument("data", type=Path)
     parser.add_argument("kind", choices=GROUPS)
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    measure_group(args.model, args.data, args.kind, args.mode, args.output, device=args.device)
+    measure_group(
+        args.model,
+        args.data,
+        args.kind,
+        args.mode,
+        args.output,
+        device=args.device,
+        shard=args.shard,
+    )

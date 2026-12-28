@@ -3,7 +3,7 @@
   "metric_scale": "fraction",
   "sample_selection": "full test split",
   "model": "OpenOneRec/OneRec-1.7B",
-  "model_revision": "be2a2a5bb3bf913f0e72e3ab0d5385797d8b11a2",
+  "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
   "dataset": "OpenOneRec/OpenOneRec-RecIF",
   "dataset_revision": "8f7cf2ee0b949e955a87a708d02024687be232c8",
   "modelscope_revision": "5ca672bdab869c5a67ced449dd69943cce8a202c",
@@ -107,12 +107,12 @@
       "item_type": "PID",
       "prompt_workload_digest": "sha256:5382510a05601485b29df153e5b9161ca97e1aa8f650ec035f8631e3b8df8708",
       "constrained": {
-        "sid_recall@32": 0.026331743802581655,
-        "item_recall@32": 0.02579406023202426
+        "sid_recall@32": 0.026315263908052975,
+        "item_recall@32": 0.02577758033749558
       },
       "unconstrained": {
-        "sid_recall@32": 0.025523819532303177,
-        "item_recall@32": 0.025001182821967633
+        "sid_recall@32": 0.02553278168336501,
+        "item_recall@32": 0.025019698535075078
       }
     },
     "interactive": {
@@ -120,12 +120,12 @@
       "item_type": "PID",
       "prompt_workload_digest": "sha256:78c81e72ed1bac5e86219db0003d372afa79417414e0ac7c8f3cf3d203e901c9",
       "constrained": {
-        "sid_recall@32": 0.22279484126984134,
-        "item_recall@32": 0.2121964285714286
+        "sid_recall@32": 0.222513888888889,
+        "item_recall@32": 0.21216706349206357
       },
       "unconstrained": {
-        "sid_recall@32": 0.210063492063492,
-        "item_recall@32": 0.19979841269841267
+        "sid_recall@32": 0.20811904761904762,
+        "item_recall@32": 0.19785396825396828
       }
     }
   }

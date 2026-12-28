@@ -16,6 +16,23 @@ case "$level" in
   *) usage; exit 2 ;;
 esac
 
+# Both full Recall cases write the same worker log names. Collection can still list both.
+run_full_recall=0
+if [[ "$level" == l5 && -n "${V1_FULL_RECALL_OUTPUT_DIR:-}" ]]; then
+  run_full_recall=1
+  for arg in "$@"; do
+    case "$arg" in
+      --collect-only|--collectonly|--co) run_full_recall=0 ;;
+      --) break ;;
+    esac
+  done
+  if [[ "$run_full_recall" == 1 && "${VLLM_GR_TARGET_DEVICE:-}" != cuda &&
+        "${VLLM_GR_TARGET_DEVICE:-}" != npu ]]; then
+    echo "Set VLLM_GR_TARGET_DEVICE=cuda or VLLM_GR_TARGET_DEVICE=npu to run full Recall." >&2
+    exit 2
+  fi
+fi
+
 # Hardware tiers describe eligibility, while levels describe CI cost. Run
 # CPU tests alongside tests for the selected accelerator. A function-level
 # accelerator marker overrides a module-level cpu_test marker.
@@ -50,6 +67,8 @@ if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu ]]; then
     python3 -m pytest "${pytest_args[@]}" \
       tests/e2e/test_beam_search_recall_npu.py tests/e2e/test_onerec_video_benchmark.py \
       tests/e2e/test_onerec_public_api_npu.py tests/e2e/test_dynamic_beam_npu.py "$@"
+  elif [[ "$level" == l5 ]]; then
+    python3 -m pytest "${pytest_args[@]}" tests/e2e/test_beam_search_recall_full_npu.py "$@"
   else
     python3 -m pytest -c tests/ascend/pytest.ini -p tests.level_plugin \
       -x --strict-test-levels --durations=10 -s -m "$expression" tests/ascend \
@@ -96,7 +115,7 @@ else
   python3 -m pytest "${pytest_args[@]}" tests "$@"
   status=$?
 fi
-if [[ "$level" == l5 && $status -eq 5 ]]; then
+if [[ "$level" == l5 && $status -eq 5 && "$run_full_recall" == 0 ]]; then
   message='No L5 tests are currently collected; no stability tests were run.'
   echo "::warning::$message"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then

@@ -88,6 +88,28 @@ def _run_logged(command: list[str], env: dict[str, str], log: Path) -> None:
         raise subprocess.CalledProcessError(status, command)
 
 
+def _model_snapshot(*, expected: tuple[str, str] | None = None) -> tuple[Path, str]:
+    """Resolve the OneRec snapshot shared by sampled and full Recall jobs."""
+    model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
+    if Path(model).is_dir():
+        pytest.fail("A calibrated Recall gate requires the pinned model snapshot")
+    revision = os.environ.get(
+        "V1_RECALL_MODEL_REVISION", "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
+    )
+    if expected is not None and (model, revision) != expected:
+        pytest.fail(f"Full Recall requires {expected[0]}@{expected[1]}, got {model}@{revision}")
+
+    from huggingface_hub import snapshot_download
+
+    # Offline caches can list the entire repository but hold only inference files.
+    path = snapshot_download(
+        repo_id=model,
+        revision=revision,
+        ignore_patterns=[".gitattributes", "LICENSE", "README.md", "assets/*.png"],
+    )
+    return Path(path), revision
+
+
 def _prepare_inputs(tmp_path: Path, groups: tuple[str, ...]) -> tuple[Path, dict[str, Path]]:
     dataset = download_datasets()
     triples = {}
@@ -160,15 +182,7 @@ def run_recall(tmp_path: Path, *, device: Literal["cuda", "npu"], tier: str | No
     # Each CI tier owns a single device. Keep local dual-GPU runs opt-in.
     local_dual = not npu and len(groups) == 2 and not (tier and os.environ.get("BUILDKITE"))
     parallel_envs = _parallel_cuda_envs(tmp_path) if local_dual else {}
-    model = os.environ.get("VLLM_GR_TEST_MODEL", "OpenOneRec/OneRec-1.7B")
-    if Path(model).is_dir():
-        pytest.fail("A calibrated Recall gate requires the pinned model snapshot")
-    revision = os.environ.get(
-        "V1_RECALL_MODEL_REVISION", "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
-    )
-    from huggingface_hub import snapshot_download
-
-    model_path = snapshot_download(repo_id=model, revision=revision)
+    model_path, revision = _model_snapshot()
     dataset, triples = _prepare_inputs(tmp_path, groups)
     # Compiled constraint tables stay in pytest's temporary directory, outside
     # the uploaded results tree.

@@ -59,6 +59,8 @@ class TestLevelRunner(unittest.TestCase):
         exclude_migrated_gpu: bool = False,
         checkpoint: str | None = None,
         recall: int | None = None,
+        full_recall: bool = False,
+        pytest_args: tuple[str, ...] = (),
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         bash = os.environ.get("TEST_BASH") or shutil.which("bash")
         self.assertIsNotNone(bash)
@@ -76,10 +78,13 @@ class TestLevelRunner(unittest.TestCase):
         env.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
         env.pop("VLLM_GR_TARGET_DEVICE", None)
         env.pop("VLLM_GR_EXCLUDE_MIGRATED_GPU_TESTS", None)
+        env.pop("V1_FULL_RECALL_OUTPUT_DIR", None)
         env.pop("ONEREC_MODEL", None)
         env.pop("V1_RECALL_OUTPUT_DIR", None)
         if recall is not None:
             env["V1_RECALL_OUTPUT_DIR"] = str(self.directory / "recall")
+        if full_recall:
+            env["V1_FULL_RECALL_OUTPUT_DIR"] = str(self.directory / "recall")
         if checkpoint is not None:
             env["ONEREC_MODEL"] = checkpoint
         if exclude_migrated_gpu:
@@ -91,7 +96,7 @@ class TestLevelRunner(unittest.TestCase):
         else:
             env.pop("VLLM_GR_RUN_MODEL_SMOKE", None)
         result = subprocess.run(
-            [bash, str(RUNNER), level, "-k", "chosen"],
+            [bash, str(RUNNER), level, "-k", "chosen", *pytest_args],
             cwd=ROOT,
             env=env,
             capture_output=True,
@@ -136,6 +141,51 @@ class TestLevelRunner(unittest.TestCase):
             "test_dynamic_beam_npu",
         ):
             self.assertIn(f"arg=tests/e2e/{name}.py", call)
+
+    def test_full_recall_l5_requires_cuda_or_npu_before_running_pytest(self) -> None:
+        for device in (None, "cpu", "mlu"):
+            with self.subTest(device=device):
+                result, calls = self.run_level("l5", smoke=False, device=device, full_recall=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("VLLM_GR_TARGET_DEVICE", result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_full_recall_l5_fails_when_no_test_matches(self) -> None:
+        for device in ("cuda", "npu"):
+            with self.subTest(device=device):
+                result, _ = self.run_level(
+                    "l5", smoke=False, device=device, full_recall=True, main=5
+                )
+                self.assertEqual(result.returncode, 5, result.stderr)
+
+    def test_full_recall_l5_can_collect_both_devices(self) -> None:
+        result, calls = self.run_level(
+            "l5", smoke=False, full_recall=True, pytest_args=("--collect-only",)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (call,) = calls
+        self.assertIn("arg=-m\narg=l5\n", call)
+        self.assertIn("arg=--collect-only", call)
+
+    def test_cuda_l5_excludes_npu_recall(self) -> None:
+        result, calls = self.run_level("l5", smoke=False, device="cuda", full_recall=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (call,) = calls
+        self.assertIn("arg=(l5) and", call)
+        self.assertIn("or gpu_test", call)
+        self.assertNotIn("or npu_test", call)
+
+    def test_npu_l5_uses_root_full_recall_test(self) -> None:
+        result, calls = self.run_level("l5", smoke=False, device="npu", full_recall=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (call,) = calls
+        self.assertNotIn("tests/ascend", call)
+        self.assertIn("arg=tests/e2e/test_beam_search_recall_full_npu.py", call)
+        self.assertIn("arg=--run-slow", call)
+        self.assertIn("arg=--strict-test-levels", call)
+        self.assertIn("arg=(l5) and", call)
+        self.assertIn("or npu_test", call)
+        self.assertIn("arg=-k\narg=chosen", call)
 
     def test_npu_recall_uses_root_config_once_per_level(self) -> None:
         for level in ("l2", "l3", "l4"):

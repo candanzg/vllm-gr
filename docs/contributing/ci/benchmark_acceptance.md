@@ -10,7 +10,7 @@ workflow.
 | [CUDA Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [Ascend Beam latency](#ascend-beam-latency) | Buildkite NPU Ready | Ascend V2 Decode replay and hardware-specific calibration, followed by the same nine latency checks |
 | [OneRec five-task Recall](#gpu-five-task-recall) | CUDA Ready, Merge and Nightly | Per-task SID Recall@32, input identity and graph replay |
-| [OneRec full-split Recall](#weekly-full-split-recall) | Buildkite CUDA Weekly | Per-task SID and item Recall@32 in both catalog modes |
+| [OneRec full-split Recall](#weekly-full-split-recall) | Buildkite CUDA and NPU Weekly | Per-task SID and item Recall@32 in both catalog modes |
 | [Ascend five-task Recall](#ascend-five-task-recall) | NPU Ready, Merge and Nightly | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
@@ -541,8 +541,9 @@ separately. Record differences in compilation cache warmth when comparing runs.
 
 ### Weekly full-split Recall
 
-The [L5 CUDA job](../../../.buildkite/test-cuda-weekly.yml) evaluates all
-130,259 test samples twice, with and without catalog constraints. It uses
+The [L5 CUDA pipeline](../../../.buildkite/test-cuda-weekly.yml) and the
+[L5 NPU pipeline](../../../.buildkite/test-npu-weekly.yml) each evaluate all
+130,259 test samples twice, with and without catalog constraints. Both use
 Beam width 128, candidate width 128 and eager execution. Only the first 32
 ranked sequences count toward Recall@32. Scores must be non-increasing across
 all 128 sequences. In constrained mode, every SID must be well formed and
@@ -553,23 +554,103 @@ Product uses IID and requires `answer_iid`. The other four tasks use PID
 and require `answer_pid`. For a shared SID, select the most frequent item
 after downsampling and break ties by the smallest numeric item ID.
 
-The job saves the measured JSON before comparing all 20 scores with the
-shared reference `tests/baseline/beam_search_recall_accuracy_full.json`.
-Buildkite collects the result and worker logs even if a score fails. Every
-task, catalog mode and metric uses the same rule: a score above the baseline
-passes, and a score that is 0.1 or more below the baseline fails the job.
+Each platform runs three parallel single-device jobs. The Kubernetes
+scheduler keeps concurrent jobs for the same platform and build on
+different hosts. All three must pass. Each task runs in both catalog modes
+on one job, with its own SID and item Recall@32 checks.
+
+| Parallel job | Tasks | Samples per mode | Scores |
+| --- | --- | ---: | ---: |
+| 0 | `video` | 38,781 | 4 |
+| 1 | `ad` (PID), `product` (IID) | 55,587 | 8 |
+| 2 | `label_cond`, `interactive` | 35,891 | 8 |
+
+The weekly steps set `V1_FULL_RECALL_SHARDED=1`. The gate validates the
+[Buildkite job index and count](https://buildkite.com/docs/pipelines/best-practices/parallel-builds)
+before downloading inputs. Each job saves its JSON before checking its
+assigned scores against the device reference under `tests/baseline/`.
+Buildkite collects the result and worker logs even if a score fails.
+For each task, catalog mode and metric, compute the drop in percentage
+points as `100 * (baseline - measured)`. Scores must be JSON numbers in
+`[0, 1]`, and each baseline must be positive. Boolean values are invalid.
+A drop of 0.1 percentage points or more in any score fails the job.
+For a 5.00% baseline, 4.90% fails and 4.91% passes. A score equal to or
+higher than its baseline always passes the score check.
 
 | Device | Reference and result filename | Artifact directory |
 | --- | --- | --- |
-| CUDA | `beam_search_recall_accuracy_full.json` | `full_recall_results/` |
+| CUDA | `beam_search_recall_accuracy_full_gpu.json` | `full_recall_results/shard-<index>/` |
+| Ascend | `beam_search_recall_accuracy_full_npu.json` | `full_recall_results_npu/shard-<index>/` |
 
-Use a fresh `V1_FULL_RECALL_OUTPUT_DIR` for each attempt. If the result
-JSON or any worker log already exists, the gate stops before downloading
-snapshots or starting a worker. This preserves logs from incomplete runs.
+Each job has a 24-hour Buildkite timeout. The pipeline adds
+60 minutes for startup when setting the Kubernetes Job deadline (90,000
+seconds). The [per-job override](https://buildkite.com/docs/agent/self-hosted/agent-stack-k8s/long-running-jobs)
+requires Agent Stack for Kubernetes 0.24.0 or later.
 
-The [shared reference](../../../tests/baseline/beam_search_recall_accuracy_full.json)
-was measured on H20-3e with Beam and candidate widths of 128. The recorded
-settings must match it. A missing reference fails before inference.
+Local runs default to all five tasks on one device and write directly
+to a fresh output directory. Full Recall and offline replay require Python
+assertions. Unset `PYTHONOPTIMIZE` and omit `-O` and `-OO`. With an output
+directory set, the L5 runner requires a CUDA or NPU target for execution
+and fails if no tests match. Run the command for the available device.
+
+```bash
+VLLM_GR_TARGET_DEVICE=cuda V1_FULL_RECALL_OUTPUT_DIR="$(mktemp -d)" bash tools/ci/run_test_level.sh l5
+VLLM_GR_TARGET_DEVICE=npu V1_FULL_RECALL_OUTPUT_DIR="$(mktemp -d)" bash tools/ci/run_test_level.sh l5
+```
+
+The gate exclusively locks the directory before checking for existing
+results or logs and holds the lock through result validation. A competing
+run or an existing artifact stops the gate before it downloads snapshots
+or starts a worker. If a process is killed and leaves `.full-recall.lock`,
+retry in a fresh directory to preserve the earlier run's files.
+
+Weekly and sampled Recall use the same cached OneRec-1.7B snapshot
+(`cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b`). The H20 and 910B4 calibrations
+used `be2a2a5bb3bf913f0e72e3ab0d5385797d8b11a2`. Both revisions contain
+identical weights, configuration and tokenizer files. Both platforms exclude the
+model card, license, Git attributes and illustrations from downloads so
+offline caches only need the model files. The weekly job rejects
+model overrides that differ from the selected reference. It still loads the
+full test splits at the dataset revision recorded in that reference.
+Before starting any worker, each job checks its assigned Parquet files
+against the per-task `source_sha256` values in the corresponding
+sampled baseline, `beam_v1_recall_gpu.json` or `beam_v1_recall_npu.json`.
+These hashes cover the complete files, including the answer labels, before
+sampling.
+
+When replaying a result, the CUDA check requires a nonempty CUDA version.
+Ascend verifies the V2 workers and records the native worker identities,
+device, Torch NPU and vLLM versions. A missing device reference stops
+the job before inference. Neither platform falls back to the other.
+Register the [NPU schedule](../../../.buildkite/schedules/weekly-npu-recall.json)
+with `WEEKLY_NPU_RECALL=1` after validation on the target Ascend queue.
+The NPU schedule requests one Ascend A2/B3 card per job at the same
+weekly time as CUDA. A weekly run skips regular Merge and Nightly jobs. An NPU-only
+run skips the CUDA image unless L1 parity or H100 calibration also needs
+it. Neither platform updates its reference.
+
+The [CUDA reference](../../../tests/baseline/beam_search_recall_accuracy_full_gpu.json)
+and the
+[Ascend reference](../../../tests/baseline/beam_search_recall_accuracy_full_npu.json)
+retain their original scores for `video`, `ad` and `product`. The top-level
+`runtime` and `vllm_gr_commit` describe those calibrations on H20-3e and
+Ascend 910B4, respectively. The original Ascend run used 16 shards at
+[50e460c](https://github.com/vllm-project/vllm-gr/commit/50e460c4ef3c6af731fa8ad532880fb00590d3e9).
+
+For `label_cond` and `interactive`, both modes use the eight scores per
+platform from shard 2 of Buildkite #1015 at merge commit `85205e4b`.
+The [NVIDIA L4 job](https://buildkite.com/vllm/vllm-gr/builds/1015/canvas?jid=01a2ca5a-6833-4815-99c1-fdb38f0852b9&tab=output)
+and [Ascend 910B3 job](https://buildkite.com/vllm/vllm-gr/builds/1015/canvas?jid=01a2ca60-58ee-4eea-8986-dcd725101929&tab=output)
+each evaluated 34,891 `label_cond` prompts and 1,000 `interactive` prompts
+per mode. Both jobs completed inference and failed the previous cutoffs
+for unconstrained `interactive` SID and item Recall@32.
+
+Both platforms use the same ordered prompts, catalogs, scoring rules and settings.
+Before inference and during offline replay, Ascend checks the workload
+and search settings against the CUDA reference. This check covers all five
+tasks, including each task's sample count, item type and ordered prompt
+digest, even when replaying a single shard. Scores and runtime checks
+use the selected device's reference.
 Each task records an ordered prompt digest. Each catalog records a
 tokenizer-independent constraint digest and a separate digest of the
 SID-to-item mapping used for scoring. Both modes hash the selected PID or
@@ -577,11 +658,11 @@ IID for every SID in numeric SID order. The mapping digests must match
 across modes and agree with the shared workload, even when all scores are
 within tolerance. Raw artifact and tokenizer digests stay in the result for
 diagnostics and may differ across environments. Device runtime fields may
-also differ from the H20 calibration. A failure can reflect a GPU or
+also differ from the corresponding calibration. A failure can reflect a GPU, NPU or
 runtime change. Inspect the recorded device and settings before attributing
 a difference to a code change.
 
-The weekly CUDA job uses `V1_RECALL_GPU_MEMORY_UTILIZATION=0.7` on `l4_1`.
+Each weekly CUDA job uses `V1_RECALL_GPU_MEMORY_UTILIZATION=0.7` on `l4_1`.
 The default outside this queue is 0.9, as in the H20 calibration. The job
 records the effective memory fraction separately from the search settings.
 It checks the resolved model length (40,960), batched token budget (65,536),
@@ -590,9 +671,9 @@ scores and elapsed wall time to its group log.
 
 Before enabling the schedule, trigger a manual build on `main` with
 `WEEKLY_GPU_RECALL=1` on `l4_1`. Check startup and peak memory for both
-catalogs, confirm that all four groups finish within 1,440 minutes and
-inspect all 20 scores against the H20 reference. The H20 measurement alone
-does not establish L4 memory headroom, runtime or numeric agreement.
+catalogs, confirm that all three jobs finish within 1,440 minutes and
+inspect all 20 scores against the CUDA reference. Validate L4 memory
+headroom, runtime and numeric agreement across all three shards.
 
 After a successful L4 run, register the
 [schedule payload](../../../.buildkite/schedules/weekly-gpu-recall.json)
@@ -602,9 +683,9 @@ schedules outside the checkout. Use `30 23 * * 6 Asia/Shanghai` (Saturday at
 23:30 Beijing time) with `WEEKLY_GPU_RECALL=1` on `main`. This selects the
 weekly CUDA pipeline independently of Ready, Merge and Nightly.
 
-To run the full-split check on a non-draft PR targeting `main`, add
-the `weekly-test` label. It selects the CUDA weekly pipeline without
-requiring the schedule flag.
+To run both full-split checks on a non-draft PR targeting `main`, add
+the `weekly-test` label. It selects both CI images and the CUDA and NPU
+weekly pipelines without requiring either schedule flag.
 
 ### Ascend five-task Recall
 

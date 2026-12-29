@@ -182,13 +182,13 @@ def _ready_shadow_report(paths: list[bytes], extra: set[str]) -> str:
     reviewed = {
         "npu": {
             "npu-beam-search-performance",
-            "npu-decode-benchmark",
+            "l2-npu-decode-benchmark",
             "l2-npu-contract",
             "l2-npu-onerec-parity",
         },
         "cuda": {
             "beam-v1-performance",
-            "decode-benchmark",
+            "l2-decode-benchmark",
             "l2-gpu-kernels",
             "l2-gpu-inproc",
             "l2-gpu-constraints",

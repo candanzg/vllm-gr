@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -40,9 +40,11 @@ class TestLevelRunner(unittest.TestCase):
             'printf \'selection=%s\\n\' "${VLLM_GR_INPROC_TEST_SELECTION-unset}" >> "$CALL_LOG"\n'
             'printf \'arg=%s\\n\' "$@" >> "$CALL_LOG"\n'
             "printf '%s\\n' END >> \"$CALL_LOG\"\n"
+            'if [[ "$*" == *test_beam_search_recall_npu.py* ]]; then exit "$RECALL_EXIT"; fi\n'
             'if [[ ${VLLM_GR_INPROC_TEST_SELECTION-unset} == include ]]; then exit "$INPROC_EXIT"; fi\n'
             'exit "$MAIN_EXIT"\n',
             encoding="utf-8",
+            newline="\n",
         )
         fake_python.chmod(0o755)
 
@@ -56,6 +58,7 @@ class TestLevelRunner(unittest.TestCase):
         device: str | None = None,
         exclude_migrated_gpu: bool = False,
         checkpoint: str | None = None,
+        recall: int | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         bash = os.environ.get("TEST_BASH") or shutil.which("bash")
         self.assertIsNotNone(bash)
@@ -68,11 +71,15 @@ class TestLevelRunner(unittest.TestCase):
             "CALL_LOG": str(log),
             "MAIN_EXIT": str(main),
             "INPROC_EXIT": str(inproc),
+            "RECALL_EXIT": str(main if recall is None else recall),
         }
         env.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
         env.pop("VLLM_GR_TARGET_DEVICE", None)
         env.pop("VLLM_GR_EXCLUDE_MIGRATED_GPU_TESTS", None)
         env.pop("ONEREC_MODEL", None)
+        env.pop("V1_RECALL_OUTPUT_DIR", None)
+        if recall is not None:
+            env["V1_RECALL_OUTPUT_DIR"] = str(self.directory / "recall")
         if checkpoint is not None:
             env["ONEREC_MODEL"] = checkpoint
         if exclude_migrated_gpu:
@@ -130,19 +137,78 @@ class TestLevelRunner(unittest.TestCase):
         ):
             self.assertIn(f"arg=tests/e2e/{name}.py", call)
 
-    def test_npu_l3_isolates_installed_tests_and_preserves_checkpoint(self) -> None:
-        result, calls = self.run_level("l3", smoke=False, device="npu", checkpoint="./tests/ascend")
+    def test_npu_recall_uses_root_config_once_per_level(self) -> None:
+        for level in ("l2", "l3", "l4"):
+            with self.subTest(level=level):
+                (self.directory / "calls.log").unlink(missing_ok=True)
+                result, calls = self.run_level(level, smoke=False, device="npu", recall=0)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if level != "l4":
+                    self.assertIn("arg=tests/ascend/pytest.ini", calls.pop(0))
+                (call,) = calls
+                self.assertNotIn("arg=-c\n", call)
+                self.assertIn("arg=--run-slow", call)
+                self.assertIn("arg=--strict-test-levels", call)
+                self.assertIn(f"arg=-m\narg=({level}) and ", call)
+                self.assertIn("or npu_test)", call)
+                self.assertIn("arg=tests/e2e/test_beam_search_recall_npu.py", call)
+                self.assertIn("arg=-k\narg=chosen", call)
+
+    def test_npu_pr_aliases_propagate_l2_recall_failure(self) -> None:
+        for level in ("pr", "pr-device"):
+            with self.subTest(level=level):
+                (self.directory / "calls.log").unlink(missing_ok=True)
+                result, calls = self.run_level(level, smoke=False, device="npu", recall=1)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                source, recall = calls
+                self.assertIn("arg=tests/ascend/pytest.ini", source)
+                self.assertNotIn("test_beam_search_recall_npu.py", source)
+                self.assertIn("arg=tests/e2e/test_beam_search_recall_npu.py", recall)
+                self.assertIn("l2", recall)
+                self.assertIn("arg=--run-slow", recall)
+
+    def test_npu_l1_skips_recall_even_when_enabled(self) -> None:
+        result, calls = self.run_level("l1", smoke=False, device="npu", recall=1)
         self.assertEqual(result.returncode, 0, result.stderr)
-        source, build, install, wheel = calls
+        (source,) = calls
+        self.assertIn("arg=tests/ascend/pytest.ini", source)
+
+    def test_npu_recall_opt_in_and_filtered_suites(self) -> None:
+        for main, recall, expected, count in [
+            (0, None, 0, 1),
+            (1, 0, 1, 1),
+            (0, 1, 1, 2),
+            (5, 0, 0, 2),
+            (0, 5, 0, 2),
+            (5, 5, 5, 2),
+        ]:
+            with self.subTest(main=main, recall=recall):
+                (self.directory / "calls.log").unlink(missing_ok=True)
+                result, calls = self.run_level(
+                    "l2", smoke=False, device="npu", main=main, recall=recall
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(len(calls), count)
+
+    def test_npu_l3_isolates_installed_tests_and_preserves_checkpoint(self) -> None:
+        result, calls = self.run_level(
+            "l3", smoke=False, device="npu", checkpoint="./tests/ascend", recall=0
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source, recall, build, install, wheel = calls
         self.assertIn("arg=--ignore=tests/ascend/test_installed_gr_runtime.py", source)
+        self.assertIn("arg=tests/e2e/test_beam_search_recall_npu.py", recall)
+        self.assertNotIn("arg=tests/ascend/pytest.ini", recall)
         self.assertIn("arg=pip\narg=wheel", build)
         self.assertIn("arg=pip\narg=install", install)
-        workdir = Path(wheel.splitlines()[0].removeprefix("cwd="))
-        self.assertNotEqual(workdir, ROOT)
-        self.assertIn(f"model={ROOT / 'tests/ascend'}\n", wheel)
+        # Compare paths in the shell's namespace, including under Git Bash.
+        root = PurePosixPath(source.splitlines()[0].removeprefix("cwd="))
+        workdir = PurePosixPath(wheel.splitlines()[0].removeprefix("cwd="))
+        self.assertNotEqual(workdir, root)
+        self.assertIn(f"model={root / 'tests/ascend'}\n", wheel)
         self.assertIn(f"path={workdir / 'site'}\n", wheel)
         self.assertIn("arg=-o\narg=pythonpath=\n", wheel)
-        self.assertIn(f"arg={ROOT / 'tests/ascend/test_installed_gr_runtime.py'}", wheel)
+        self.assertIn(f"arg={root / 'tests/ascend/test_installed_gr_runtime.py'}", wheel)
         self.assertIn("arg=-k\narg=chosen", wheel)
 
     def test_platform_selection_combines_levels_and_device_markers(self) -> None:

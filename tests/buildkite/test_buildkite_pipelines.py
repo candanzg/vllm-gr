@@ -29,23 +29,25 @@ def test_h100_calibration_is_opt_in_and_non_blocking() -> None:
     assert job["artifact_paths"] == [f"{output}/beam_v1_performance.json"]
 
 
-def test_buildkite_ready_runs_migrated_benchmarks() -> None:
+def test_cuda_ready_keeps_latency_and_one_prompt_parity() -> None:
     ready = yaml.safe_load((REPO_ROOT / ".buildkite/test-cuda-ready.yml").read_text())
     jobs = {step["key"]: step for step in ready["steps"] if "key" in step}
     assert "beam-v1-performance" in jobs
     assert jobs["beam-v1-performance"]["label"] == "Beam Search Performance Test"
-    assert "decode-benchmark" in jobs
+    system = shlex.split(jobs["l2-gpu-system"]["command"])
+    assert "--ignore=tests/e2e/test_beam_search_recall_gpu.py" in system
+    assert system[-1] == "tests/e2e" and "--run-slow" in system
+    assert system[system.index("-m") + 1] == "gpu_test and (l2 or cuda_ready)"
     beam = jobs["beam-v1-performance"]
     assert "test_beam_v1_performance_gpu.py" in beam["command"]
     assert beam["command"].endswith("::test_beam_v1_performance")
     assert beam["mirror_hardwares"] == "l4_1"
     assert not beam.get("soft_fail")
     assert "V1_PERF_BASELINE_FILE" not in beam["env"]
-    assert jobs["decode-benchmark"]["mirror_hardwares"] == "l4_1"
+    assert jobs["l2-decode-benchmark"]["mirror_hardwares"] == "l4_1"
     output = beam["env"]["V1_PERF_OUTPUT_DIR"]
     assert f"{output}/result_*.json" in beam["artifact_paths"]
     assert f"{output}/beam_v1_performance.json" in beam["artifact_paths"]
-    assert "test_beam_search_recall_gpu.py" in jobs["decode-benchmark"]["command"]
     assert "[compare]" not in jobs["beam-v1-performance"]["command"]
     assert "find-beam" not in jobs["beam-v1-performance"]["command"]
     merge = yaml.safe_load((REPO_ROOT / ".buildkite/test-cuda-merge.yml").read_text())
@@ -126,23 +128,41 @@ def test_npu_nightly_offline_benchmark_matrix(tmp_path: Path) -> None:
     _assert_single_pytest_target(args, "test_npu_offline_benchmark_matrix")
 
 
-def test_buildkite_npu_decode_benchmark() -> None:
+def test_npu_ready_keeps_one_prompt_parity() -> None:
     ready = yaml.safe_load((REPO_ROOT / ".buildkite/test-npu-ready.yml").read_text())
-    (job,) = [step for step in ready["steps"] if step.get("key") == "npu-decode-benchmark"]
-    assert job["depends_on"] == "upload-npu-ready-pipeline"
-    assert job["mirror_hardwares"] == "a2b3_npu_1"
-    assert job["timeout_in_minutes"] == 360
-    args = shlex.split(job["command"])
-    assert args[args.index("-m", args.index("pytest")) + 1] == "l4 and npu_test"
-    assert "--run-slow" in args and "--strict-test-levels" in args
-    assert args[-1] == "tests/e2e/test_beam_search_recall_npu.py"
-    assert (REPO_ROOT / args[-1]).is_file()
-    output = job["env"]["V1_RECALL_OUTPUT_DIR"]
-    assert output == "v1_recall_results_npu"
-    for suffix in ("json", "log", "txt", "md"):
-        assert f"{output}/**/*.{suffix}" in job["artifact_paths"]
-    baseline = REPO_ROOT / "tests/baseline/beam_v1_recall_npu.json"
-    assert (job["env"].get("V1_RECALL_NPU_CALIBRATE") == "1") == (not baseline.exists())
+    jobs = {step["key"]: step for step in ready["steps"]}
+    args = shlex.split(jobs["l2-npu-onerec-parity"]["command"])
+    assert args[-1].endswith("::test_onerec_npu_offline_online_parity")
+    assert args[args.index("-m") + 1] == "l2 and npu_test" and "--run-slow" in args
+
+
+def test_one_serial_decode_benchmark_per_platform_and_level() -> None:
+    seen = set()
+    for device, marker, hardware in (("cuda", "gpu", "l4_1"), ("npu", "npu", "a2b3_npu_1")):
+        for tier, level in (("ready", "l2"), ("merge", "l3"), ("nightly", "l4")):
+            config = REPO_ROOT / f".buildkite/test-{device}-{tier}.yml"
+            jobs = yaml.safe_load(config.read_text())["steps"]
+            (job,) = [step for step in jobs if step.get("key", "").endswith("decode-benchmark")]
+            assert job["key"] not in seen
+            seen.add(job["key"])
+            prefix = "npu-" if device == "npu" else "cuda-" if tier == "nightly" else ""
+            assert job["depends_on"] == f"upload-{prefix}{tier}-pipeline"
+            assert job["mirror_hardwares"] == hardware
+            assert job["timeout_in_minutes"] == 90
+            assert "parallelism" not in job
+            args = shlex.split(job["command"])
+            assert args[args.index("-m", args.index("pytest")) + 1] == f"{level} and {marker}_test"
+            assert "--run-slow" in args and "--strict-test-levels" in args
+            assert args[-1] == f"tests/e2e/test_beam_search_recall_{marker}.py"
+            env = job["env"]
+            if device == "cuda":
+                assert env["V1_RECALL_PREFILL_TOKEN_BUCKETS"] == "12288 16384 22808"
+            else:
+                assert env["VLLM_GR_TARGET_DEVICE"] == "npu"
+                assert {k for k in env if k.startswith("V1_RECALL_")} == {"V1_RECALL_OUTPUT_DIR"}
+            output = env["V1_RECALL_OUTPUT_DIR"]
+            for suffix in ("json", "log", "txt", "md"):
+                assert f"{output}/**/*.{suffix}" in job["artifact_paths"]
 
 
 def test_npu_ready_beam_search_performance() -> None:

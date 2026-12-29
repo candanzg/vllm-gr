@@ -56,12 +56,21 @@ if [[ "${VLLM_GR_TARGET_DEVICE:-}" == npu ]]; then
       --ignore=tests/ascend/test_installed_gr_runtime.py "$@"
   fi
   status=$?
-  if [[ "$level" == l3 && -n "${ONEREC_MODEL:-}" ]]; then
-    # A filter can select only the installed tests or only the source tests.
+  # A filter may match only one suite. Preserve failures and return 5 only
+  # when every invocation collected no tests.
+  run_npu_subset() {
     if [[ $status -ne 0 && $status -ne 5 ]]; then exit "$status"; fi
-    bash tools/ci/run_npu_wheel_tests.sh -x -m "$expression" "$@"
-    wheel_status=$?
-    if [[ $wheel_status -ne 5 ]]; then status=$wheel_status; fi
+    "$@"
+    local subset_status=$?
+    if [[ $subset_status -ne 5 ]]; then status=$subset_status; fi
+  }
+  if [[ -n "${V1_RECALL_OUTPUT_DIR:-}" &&
+        ( "$level" == pr || "$level" == pr-device || "$level" == l2 || "$level" == l3 ) ]]; then
+    # Recall uses the root pytest configuration, separate from tests/ascend.
+    run_npu_subset python3 -m pytest "${pytest_args[@]}" tests/e2e/test_beam_search_recall_npu.py "$@"
+  fi
+  if [[ "$level" == l3 && -n "${ONEREC_MODEL:-}" ]]; then
+    run_npu_subset bash tools/ci/run_npu_wheel_tests.sh -x -m "$expression" "$@"
   fi
 elif [[ "${VLLM_GR_RUN_MODEL_SMOKE:-}" == 1 ]]; then
   selection_plugin=(-p tools.ci.inproc_test_selection)

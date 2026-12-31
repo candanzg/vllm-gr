@@ -47,6 +47,7 @@ nav:
         - Prefill Execution:
           - design/feature/cuda_prefill_graph.md
           - design/feature/npu_prefill_bsnd.md
+          - design/feature/ascend_mooncake_prefix.md
         - Decode Attention:
           - design/feature/cuda_decode_attention.md
           - design/feature/npu_decode_execution.md

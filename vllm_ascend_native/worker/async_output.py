@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from threading import Lock
 from typing import Protocol
 
@@ -38,9 +39,11 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
         event,
         *,
         output_handler: BeamOutputHandler,
+        on_success: Callable[[], None] | None = None,
     ):
         self.owner = owner
         self._output_handler = output_handler
+        self._on_success = on_success
         self.metadata = metadata
         self.request_ids = request_ids
         self.steps = steps
@@ -55,7 +58,7 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
     def get_kv_connector_output(self) -> None:
         return None
 
-    def get_output(self) -> ModelRunnerOutput:
+    def get_output(self, *, retiring: bool = False) -> ModelRunnerOutput:
         # The native consumer calls once. Explicit retirement/close can also
         # drain an in-flight output, so a subsequent consumer reuses this result.
         with self._lock:
@@ -76,6 +79,13 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
                     terminal = self._output_handler.format_terminal(
                         self._payload, self.metadata, self.request_ids, self.steps
                     )
+                    if (
+                        self._on_success is not None
+                        and not retiring
+                        and terminal.failure is None
+                        and terminal.output is not None
+                    ):
+                        self._on_success()
                 finally:
                     # The copy event fences serving-stream work and D2H. Even
                     # a host conversion failure can release the device owner.

@@ -130,6 +130,27 @@ def test_terminal_receipt_waits_for_event_and_owns_columns(monkeypatch: pytest.M
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("outcome", ["success", "failed", "retired"])  # type: ignore[misc]
+def test_prefix_publish_requires_success(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    execution, _ = _execution("cpu")
+    execution.mooncake = Mock()
+    publish = execution.mooncake.publish
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=lambda: None)),
+    )
+    pending, *_ = _enqueue(execution)
+    if outcome == "failed":
+        pending._payload[:, :, -1].zero_()
+    result = pending.get_output(retiring=outcome == "retired")
+    assert pending.get_output() is result
+    assert publish.call_count == int(outcome == "success")
+    execution.assert_drained()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
 def test_retirement_drains_async_owner_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.v1.beam.dispatch import GRRetireMetadata
 

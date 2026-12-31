@@ -28,6 +28,7 @@ from vllm_gr.config.models import (
     runtime_constraint_table,
 )
 from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.platforms.npu.gr.beam.mooncake import MooncakePrefix
 from vllm_gr.platforms.npu.gr.options import beam_capacity, candidate_capacity
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
@@ -163,6 +164,7 @@ class AscendBeamExecution:
                 "sid_token_ids must be provided exactly when gr.sid_stage_vocab is enabled"
             )
         self.runner = runner
+        self.mooncake = MooncakePrefix.configured()
         self.output_handler = output_handler
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -221,6 +223,11 @@ class AscendBeamExecution:
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
         self.assert_drained()
+        # A live reload can change weights without changing the model path.
+        # Re-enable sharing only in a new deployment with a fresh namespace.
+        if self.mooncake is not None:
+            self.mooncake.close()
+            self.mooncake = None
         if not self.stage_lm_head:
             return
         if self.constraint_backend is not None:
@@ -407,6 +414,8 @@ class AscendBeamExecution:
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
                 plan = metadata.user_kv_plan
+                if self.mooncake is not None and self.mooncake.eligible(metadata):
+                    frame = self.mooncake.prepare(self.runner, frame)
                 result = self.runner.execute_step(
                     frame,
                     decode_token_ids={},
@@ -423,6 +432,8 @@ class AscendBeamExecution:
                         else None
                     ),
                 )
+                if self.mooncake is not None:
+                    self.mooncake.stage()
                 logits, use_xllm = result.logits, False
             else:
                 logits, use_xllm = self._decode(frame, metadata, view)
@@ -739,6 +750,7 @@ class AscendBeamExecution:
             payload,
             event,
             output_handler=self.output_handler,
+            on_success=self.mooncake.publish if self.mooncake is not None else None,
         )
         self._terminal_pending = result
         self._terminal_source = None
@@ -757,12 +769,14 @@ class AscendBeamExecution:
         # constraint-version resources. A failed fence never reports release.
         terminal = self._terminal_pending
         if terminal is not None:
-            terminal.get_output()
+            terminal.get_output(retiring=True)
             return
         self.runner.synchronize()
         self._release_after_fence()
 
     def _release_after_fence(self):
+        if self.mooncake is not None:
+            self.mooncake.pending = None
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -800,7 +814,7 @@ class AscendBeamExecution:
                     raise ValueError("Retirement does not own the active session")
                 if terminal.metadata.owner_generation != metadata.owner_generation:
                     raise ValueError("Retirement owner generation changed")
-                terminal.get_output()
+                terminal.get_output(retiring=True)
             elif self.session is not None:
                 if self.session.session_id != metadata.session_id:
                     raise ValueError("Retirement does not own the active session")
@@ -822,6 +836,8 @@ class AscendBeamExecution:
     def close(self):
         if self.session is not None or self._terminal_pending is not None:
             self._release()
+        if self.mooncake is not None:
+            self.mooncake.close()
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:

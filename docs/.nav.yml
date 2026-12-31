@@ -43,6 +43,7 @@ nav:
         - Requests and Scheduling:
           - design/feature/beam_batch_execution.md
           - design/feature/async_scheduling.md
+          - design/feature/mooncake_store.md
           - design/feature/ascend_kv_startup_plan.md
         - Prefill Execution:
           - design/feature/cuda_prefill_graph.md
